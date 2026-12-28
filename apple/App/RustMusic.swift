@@ -1,0 +1,275 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+@main
+struct RustMusic: App {
+    @StateObject private var p = Player()
+    var body: some Scene {
+        WindowGroup {
+            Home(p:p)
+                .preferredColorScheme(p.state.flag("dark") ? .dark : .light)
+                .tint(Color(red:0.34,green:0.44,blue:0.79))
+                #if os(macOS)
+                .frame(minWidth:780,minHeight:570)
+                #endif
+        }
+        #if os(macOS)
+        .commands {
+            CommandGroup(replacing:.newItem) {}
+            CommandMenu("播放") {
+                Button("播放或暂停") {p.toggle()}.keyboardShortcut("p",modifiers:[.command])
+                Button("上一首") {p.select("prev")}.keyboardShortcut(.leftArrow,modifiers:[.command])
+                Button("下一首") {p.select("next")}.keyboardShortcut(.rightArrow,modifiers:[.command])
+            }
+        }
+        #endif
+    }
+}
+extension View {
+    func panel() -> some View {
+        padding(13).frame(maxWidth:.infinity,alignment:.leading)
+            .background(.regularMaterial,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+    }
+}
+struct Home: View {
+    @ObservedObject var p:Player
+    @State private var page = 0
+    @State private var picker = false
+    @State private var folder = false
+    @State private var showPlayer = false
+    @State private var share = ""
+    @State private var importer = false
+    let tabs = ["音乐库","歌曲","队列","设置"]
+    let icons = ["square.stack","music.note","list.bullet","gearshape"]
+    var body: some View {
+        VStack(spacing:0) {
+            HStack(spacing:0) {
+                #if os(macOS)
+                VStack(alignment:.leading,spacing:12) {
+                    Label("Rust Music",systemImage:"waveform").font(.title2.bold()).padding(.bottom,15)
+                    ForEach(0..<4,id:\.self) { i in
+                        Button { choose(i) } label: {
+                            Label(tabs[i],systemImage:icons[i]).padding(10).frame(maxWidth:.infinity,alignment:.leading)
+                                .background(Color.accentColor.opacity(page == i ? 0.16 : 0),in:RoundedRectangle(cornerRadius:12))
+                        }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                }.padding(18).frame(width:195).background(.thinMaterial)
+                #endif
+                VStack(spacing:10) {
+                    HStack {
+                        Text(page == 1 ? p.name : tabs[page]).font(.title2.bold()).lineLimit(1)
+                        Spacer()
+                        if p.searching || p.loading { ProgressView().controlSize(.small) }
+                        if page == 0 { Button { folder = false;picker = true } label:{Label("导入",systemImage:"plus")} }
+                    }
+                    if page == 0 || page == 1 {
+                        HStack {
+                            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                            TextField("歌曲或歌手",text:$p.query).textFieldStyle(.plain).onSubmit {p.search()}
+                            Button("搜索") {p.search()}.disabled(p.searching)
+                        }.panel()
+                    }
+                    if !p.message.isEmpty {
+                        HStack { Text(p.message).font(.caption).lineLimit(3);Spacer()
+                            Button {p.message = ""} label:{Image(systemName:"xmark")}
+                        }.panel()
+                    }
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:8) {
+                            if page == 0 {library}
+                            else if page == 3 {SettingsPanel(p:p,folder:{folder = true;picker = true})}
+                            else {tracks}
+                        }
+                    }
+                }.padding(16)
+            }
+            if !p.current.isEmpty {
+                HStack(spacing:16) {
+                    Button {showPlayer = true} label:{
+                        HStack {
+                            Image(systemName:"waveform").font(.title2).foregroundColor(.accentColor)
+                            VStack(alignment:.leading) {
+                                Text(p.current.str("title")).font(.headline).lineLimit(1)
+                                Text(p.current.str("artist")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }
+                    Transport(p:p)
+                }.buttonStyle(.plain).panel().padding(.horizontal,12).padding(.bottom,8)
+            }
+            #if os(iOS)
+            HStack {
+                ForEach(0..<4,id:\.self) { i in
+                    Button {choose(i)} label:{
+                        VStack(spacing:4){Image(systemName:icons[i]);Text(tabs[i]).font(.caption)}
+                            .frame(maxWidth:.infinity).foregroundColor(page == i ? .accentColor : .secondary)
+                    }
+                }
+            }.padding(.vertical,9).background(.regularMaterial)
+            #endif
+        }
+        .background(LinearGradient(colors:[Color.indigo.opacity(0.15),Color.gray.opacity(0.09),Color.blue.opacity(0.13)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
+        .onChange(of:p.searching){ active in if !active {page = 1} }
+        .sheet(isPresented:$showPlayer){NowPlaying(p:p)}
+        .alert("导入在线歌单",isPresented:$importer) {
+            TextField("歌单链接或 ID",text:$share)
+            Button("取消",role:.cancel){}
+            Button("导入"){p.query = share;p.search(true)}
+        }
+        .fileImporter(isPresented:$picker,allowedContentTypes:folder ? [.folder] : [.audio],allowsMultipleSelection:!folder) { result in
+            do {
+                let urls = try result.get()
+                if folder,let first = urls.first {
+                    try Core.setFolder(first);p.directory = first.lastPathComponent
+                } else if !urls.isEmpty { p.add(urls);page = 1 }
+            } catch {p.message = error.localizedDescription}
+        }
+    }
+    func choose(_ i:Int) {
+        if i == 2 {p.show("queue","播放队列")}
+        if i == 1 && p.list == "queue" {p.show("local","本地音乐")}
+        page = i
+    }
+    func entry(_ k:String,_ name:String,_ icon:String,_ count:Int) -> some View {
+        Button {
+            p.show(k,name);page = 1
+        } label:{
+            HStack {Label(name,systemImage:icon).lineLimit(1);Spacer();Text("\(count)").foregroundStyle(.secondary);Image(systemName:"chevron.right").font(.caption)}
+                .panel().contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+    var library: some View {
+        Group {
+            entry("local","本地音乐","music.note",p.state.int("local"))
+            entry("history","最近播放","clock",p.state.int("history"))
+            Text("我的收藏").font(.headline).padding(.top)
+            entry("favorites","收藏单曲","heart",p.state.int("favorites"))
+            Text("收藏歌单").font(.subheadline).foregroundStyle(.secondary)
+            groups("saved","saved:")
+            HStack {Text("我的歌单").font(.headline);Spacer();Button("导入在线歌单"){importer = true}}.padding(.top)
+            groups("playlists","pl:")
+        }
+    }
+    func groups(_ group:String,_ prefix:String) -> some View {
+        let a = p.state.rows(group)
+        return ForEach(a.indices,id:\.self) { i in
+            let item = a[i]
+            entry(prefix+item.str("id"),item.str("name"),"music.note.list",item.int("count"))
+        }
+    }
+    @ViewBuilder var tracks: some View {
+        if p.list.hasPrefix("pl:") {
+            Button("收藏整个歌单") {
+                p.change("collect",0,String(p.list.dropFirst(3)));p.message = "已保存到收藏歌单"
+            }.buttonStyle(.bordered)
+        }
+        if p.songs.isEmpty { Text("这里还没有歌曲").foregroundStyle(.secondary).padding() }
+        ForEach(p.songs.indices,id:\.self) { i in
+            let s = p.songs[i]
+            HStack {
+                Button {p.select("play",i)} label:{
+                    HStack {
+                        Text("\(i+1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width:30)
+                        VStack(alignment:.leading) {
+                            Text(s.str("title")).font(.headline).lineLimit(1)
+                            Text(s.str("artist")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Menu {options(s,i)} label:{ Image(systemName:"ellipsis.circle").font(.title3) }.fixedSize()
+            }.panel().contextMenu {options(s,i)}
+        }
+    }
+    @ViewBuilder func options(_ song:Object,_ idx:Int) -> some View {
+        Button("播放"){p.select("play",idx)}
+        Button(p.downloadLabel){p.download(song)}
+        if p.list == "local" {Button("从本地列表移除",role:.destructive){p.change("remove",idx,"local")}}
+    }
+}
+struct Transport:View {
+    @ObservedObject var p:Player
+    var body:some View {
+        HStack(spacing:16){
+            Button {p.select("prev")} label:{Image(systemName:"backward.end.fill")}
+            Button {p.toggle()} label:{Image(systemName:p.playing ? "pause.circle.fill" : "play.circle.fill").font(.largeTitle).foregroundColor(.accentColor)}
+            Button {p.select("next")} label:{Image(systemName:"forward.end.fill")}
+        }.buttonStyle(.plain)
+    }
+}
+struct NowPlaying: View {
+    @ObservedObject var p: Player
+    @Environment(\.dismiss) private var dismiss
+    @State private var drag: Double?
+    var body: some View {
+        VStack(spacing:15) {
+            HStack {
+                Button("完成"){dismiss()};Spacer()
+                Button {p.change("heart")} label:{Image(systemName:p.state.flag("fav") ? "heart.fill" : "heart")}
+            }
+            Text(p.current.str("title")).font(.title.bold()).lineLimit(1)
+            Text(p.current.str("artist")).foregroundStyle(.secondary)
+            if p.lines.isEmpty {
+                Spacer();Image(systemName:"waveform").font(.system(size:70)).foregroundColor(.accentColor);Spacer()
+            } else { lyrics }
+            Slider(value:Binding(get:{drag ?? p.progress},set:{drag = $0}),in:0...max(1,p.length),onEditingChanged:{editing in
+                if !editing,let value = drag { p.schedule(value,play:p.playing);drag = nil }
+            })
+            Transport(p:p)
+            Button(["列表循环","单曲循环","随机播放"][p.state.int("mode")]) {p.change("mode")}
+            Button(p.downloadLabel){p.download(p.current)}
+            if !p.message.isEmpty {Text(p.message).font(.caption)}
+        }.padding(24)
+        #if os(macOS)
+        .frame(width:430,height:550)
+        #endif
+    }
+    var lyrics:some View {
+        let active = p.lines.lastIndex { $0.int("ms") <= Int(p.progress*1000) } ?? 0
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing:16) {
+                    ForEach(p.lines.indices,id:\.self){i in
+                        let line = p.lines[i]
+                        Button {p.schedule(Double(line.int("ms"))/1000,play:p.playing)} label:{
+                            VStack {
+                                Text(line.str("text"))
+                                if p.state.flag("translate") && !line.str("sub").isEmpty {Text(line.str("sub")).font(.caption)}
+                            }.foregroundColor(i == active ? .accentColor : .secondary)
+                        }.buttonStyle(.plain).id(i)
+                    }
+                }
+            }.onChange(of:active){i in withAnimation {proxy.scrollTo(i,anchor:.center)} }
+        }
+    }
+}
+struct SettingsPanel:View {
+    @ObservedObject var p:Player
+    let folder:()->Void
+    func choice(_ title:String,_ key:String,_ opts:[String]) -> some View {
+        Picker(title,selection:Binding(get:{p.state.int(key)},set:{p.change(key,$0)})) {
+            ForEach(opts.indices,id:\.self){ i in Text(opts[i]).tag(i) }
+        }.pickerStyle(.menu).panel()
+    }
+    func toggle(_ label:String,_ key:String) -> some View {
+        Toggle(label,isOn:Binding(get:{p.state.flag(key)},set:{_ in p.change(key)})).toggleStyle(.switch).panel()
+    }
+    var body:some View {
+        Group {
+            toggle("深色主题","dark")
+            toggle("歌词翻译","translate")
+            choice("播放音质","quality",["标准 128k","极高 320k","无损 FLAC"])
+            choice("均衡器","preset",["关闭","低音增强","人声","摇滚","流行","古典","电子"])
+            Text("歌曲下载").font(.headline).padding(.top)
+            choice("下载格式","download_format",["MP3","FLAC 原文件"])
+            if p.rate > 0 {choice("下载音质","download_quality",Core.rates.map { "\($0) kbps" })}
+            HStack {Text("下载目录");Spacer();Text(p.directory).lineLimit(1).foregroundStyle(.secondary);Button("更改",action:folder)}.panel()
+            Button("恢复默认目录"){UserDefaults.standard.removeObject(forKey:"downloadBookmark");p.directory = Core.standardFolder.lastPathComponent}
+        }
+        Text("本地缓存").font(.headline).padding(.top)
+        choice("最大缓存","limit",["不限"] + (1...100).map { "\($0) GB" })
+        Button("清理播放缓存"){_ = Core.call("clear");p.message = "缓存已清理"}.buttonStyle(.bordered)
+    }
+}

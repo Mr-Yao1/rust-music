@@ -2,6 +2,7 @@
 
 mod appearance;
 mod auth;
+mod downloads;
 mod eq;
 mod i18n;
 mod installer;

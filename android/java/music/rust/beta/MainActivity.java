@@ -1,0 +1,319 @@
+package music.rust.beta;
+import android.app.*;
+import android.content.*;
+import android.database.Cursor;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.os.*;
+import android.provider.OpenableColumns;
+import android.text.*;
+import android.view.*;
+import android.view.inputmethod.*;
+import android.widget.*;
+import org.json.*;
+import java.util.*;
+import static music.rust.beta.Core.*;
+
+public class MainActivity extends Activity {
+ JSONObject state,pending;
+ LinearLayout root,body;
+ ScrollView scroll;
+ TextView title,artist,elapsed,lyric,heart;
+ ImageView cover,toggle;
+ SeekBar seek;
+ Handler h=new Handler(Looper.getMainLooper());
+ int ink,dim,paper,blue,tint,tab,revision,lastLine;
+ boolean dark,full,drag,busy;
+ String key="",name="",query="",status="";
+ static final String[] MODES={"列表循环","单曲循环","随机播放"};
+ static final String[] EQ={"关闭","低音增强","人声","摇滚","流行","古典","电子"};
+ int dp(int v){return Math.round(v*getResources().getDisplayMetrics().density);}
+ void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
+ void bg(View v,int color,int radius){
+  GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));v.setBackground(d);
+ }
+ void put(LinearLayout p,View v,int w,int ht,float weight){
+  p.addView(v,new LinearLayout.LayoutParams(w<0?w:dp(w),ht<0?ht:dp(ht),weight));
+ }
+ LinearLayout box(boolean vertical){
+  LinearLayout l=new LinearLayout(this);l.setOrientation(vertical?1:0);l.setGravity(Gravity.CENTER_VERTICAL);return l;
+ }
+ void gap(int height){put(body,new View(this),-1,height,0);}
+ LinearLayout row(){
+  LinearLayout l=box(false);bg(l,paper,18);l.setPadding(dp(14),dp(6),dp(10),dp(6));l.setMinimumHeight(dp(59));put(body,l,-1,-2,0);gap(6);return l;
+ }
+ TextView label(String t,int size,int color,boolean bold){
+  TextView v=new TextView(this);v.setText(t);v.setTextColor(color);v.setTextSize(size);
+  if(bold)v.setTypeface(Typeface.DEFAULT_BOLD);v.setGravity(Gravity.CENTER_VERTICAL);
+  v.setSingleLine();v.setEllipsize(TextUtils.TruncateAt.END);return v;
+ }
+ TextView button(String t,boolean active,Runnable run){
+  TextView v=label(t,14,active?Color.WHITE:blue,true);v.setGravity(17);
+  bg(v,active?(dark?0xff4963ae:blue):tint,14);v.setOnClickListener(x->run.run());return v;
+ }
+ ImageView icon(int id,String desc,Runnable fn){
+  ImageView v=new ImageView(this);v.setImageResource(id);v.setContentDescription(desc);
+  v.setColorFilter(ink);v.setPadding(dp(10),dp(10),dp(10),dp(10));v.setOnClickListener(x->fn.run());return v;
+ }
+ void head(String text){gap(14);put(body,label(" "+text,14,dim,true),-1,34,0);}
+ LinearLayout pair(String a,String b){
+  LinearLayout v=box(true);put(v,label(a,16,ink,true),-1,26,0);put(v,label(b,12,dim,false),-1,21,0);return v;
+ }
+ void tile(String a,String b,String action,Runnable run){
+  LinearLayout l=row();put(l,pair(a,b),0,-2,1);put(l,button(action,false,run),78,40,0);l.setOnClickListener(v->run.run());
+ }
+ void heading(String t){
+  LinearLayout l=box(false);put(body,l,-1,60,0);
+  if(!key.isEmpty()||full)put(l,button("返回",false,this::onBackPressed),58,39,0);
+  else{ImageView logo=new ImageView(this);logo.setImageResource(R.mipmap.app);put(l,logo,34,34,0);}
+  put(l,label("  "+t,23,ink,true),0,52,1);gap(8);
+ }
+ public void onCreate(Bundle b){
+  super.onCreate(b);Core.init(this);
+  if(b!=null){try{pending=new JSONObject(b.getString("pending",""));}catch(JSONException ignored){}tab=b.getInt("tab");full=b.getBoolean("full");key=b.getString("key","");name=b.getString("name","");query=b.getString("query","");}
+  render();
+  if(Build.VERSION.SDK_INT>=33&&!getPreferences(0).getBoolean("asked",false)){
+   getPreferences(0).edit().putBoolean("asked",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},9);
+  }
+ }
+ protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);if(pending!=null)b.putString("pending",pending.toString());b.putInt("tab",tab);b.putBoolean("full",full);b.putString("key",key);b.putString("name",name);b.putString("query",query);}
+ protected void onResume(){super.onResume();h.post(ticker);}
+ protected void onPause(){h.removeCallbacks(ticker);super.onPause();}
+ public void onBackPressed(){
+  if(full)full=false;else if(!key.isEmpty())key="";else if(tab!=0)tab=0;else{super.onBackPressed();return;}render();
+ }
+ void open(String k,String n){key=k;name=n;render();}
+ void render(){
+  state=call("state");revision=Playback.revision;
+  dark=state.optBoolean("dark");ink=dark?0xfff3f5ff:0xff1c2335;dim=dark?0xffadb6ce:0xff616b80;
+  paper=dark?0xff252b3b:0xedffffff;blue=dark?0xffafc5ff:0xff4e68b6;tint=dark?0xff363f57:0xffe9edfa;
+  root=box(true);root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,dark?new int[]{0xff1a2032,0xff121522}:new int[]{0xffe0e6fa,0xfff3f3f8,0xffd6dbea}));
+  root.setOnApplyWindowInsetsListener((v,in)->{
+   if(Build.VERSION.SDK_INT>=30){Insets x=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime()|WindowInsets.Type.displayCutout());v.setPadding(x.left,x.top,x.right,x.bottom);}
+   return in;
+  });
+  getWindow().getDecorView().setSystemUiVisibility(dark?0:8208);getWindow().setNavigationBarColor(dark?0xff121522:0xffd6dbea);
+  if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
+  scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);put(root,scroll,-1,0,1);
+  body=box(true);body.setPadding(dp(16),dp(8),dp(16),dp(16));scroll.addView(body);
+  title=artist=elapsed=lyric=heart=null;toggle=cover=null;seek=null;drag=false;lastLine=-2;
+  String[] tabs={"音乐库","搜索","队列","设置"};
+  JSONObject s=state.optJSONObject("current");if(s==null)full=false;
+  heading(full?"正在播放":key.isEmpty()?tabs[tab]:name);
+  if(full)player(s);
+  else{
+   if(!key.isEmpty())songs(key);
+   else if(tab==0)library();else if(tab==1)search();else if(tab==2)songs("queue");else settings();
+   if(s!=null)mini(s);
+   LinearLayout nav=box(false);nav.setPadding(dp(12),dp(8),dp(12),dp(10));put(root,nav,-1,-2,0);
+   for(int i=0;i<4;i++){int n=i;put(nav,button(tabs[i],tab==i,()->{tab=n;open("","");}),0,44,1);}
+  }
+  setContentView(root);root.requestApplyInsets();tick();
+ }
+ void library(){
+  tile("本地音乐",state.optInt("local")+" 首 · 从设备选择音频","导入",this::pick);
+  if(state.optInt("local")>0)tile("设备歌曲","仅访问已选择的文件","查看",()->open("local","本地音乐"));
+  tile("最近播放",state.optInt("history")+" 首","查看",()->open("history","最近播放"));
+  head("我的收藏");tile("收藏单曲",state.optInt("favorites")+" 首","查看",()->open("favorites","收藏单曲"));
+  groups("saved","saved:");
+  head("我的歌单");tile("导入在线歌单","粘贴歌单链接或输入 ID","粘贴导入",this::importList);
+  groups("playlists","pl:");
+ }
+ void groups(String group,String prefix){
+  JSONArray a=state.optJSONArray(group);if(a==null)return;
+  if(group.equals("saved"))head("收藏歌单  ·  "+a.length());
+  for(int i=0;i<a.length();i++){JSONObject p=a.optJSONObject(i);String n=p.optString("name");
+   tile(n,p.optInt("count")+" 首","打开",()->open(prefix+p.optString("id"),n));}
+ }
+ void importList(){
+  EditText e=new EditText(this);e.setHint("歌单分享链接或 ID");
+  new AlertDialog.Builder(this).setTitle("导入在线歌单").setView(e).setNegativeButton("取消",null).setPositiveButton("导入",(d,x)->{
+   String v=e.getText().toString().trim();if(v.isEmpty())return;toast("正在导入歌单");
+   io.execute(()->{JSONObject result=call("import",v,0);runOnUiThread(()->{if(isDestroyed())return;toast(result.optString("error","已导入我的歌单"));render();});});
+  }).show();
+ }
+ void remove(String k,int i){
+  new AlertDialog.Builder(this).setTitle("从当前列表移除？").setMessage("不会删除本地文件或其他收藏。").setNegativeButton("取消",null).setPositiveButton("移除",(d,w)->{call("remove",k,i);if(!k.equals("local"))key="";render();}).show();
+ }
+ void songs(String k){
+  if(k.contains(":")){
+   LinearLayout l=row();
+   if(k.startsWith("pl:"))put(l,button("收藏歌单",true,()->{JSONObject r=call("collect",k.substring(3),0);toast(r.optString("error","已保存在我的收藏"));}),0,42,1);
+   put(l,button("移除歌单",false,()->remove(k,0)),0,42,1);
+  }
+  JSONArray a=call("list",k,0).optJSONArray("songs");
+  if(a==null||a.length()==0){head("这里还没有歌曲");return;}
+  append(k,a,0);
+ }
+ void append(String k,JSONArray a,int from){
+  int end=Math.min(a.length(),from+60);
+  for(int i=from;i<end;i++){
+   int idx=i;JSONObject s=a.optJSONObject(i);LinearLayout l=row();
+   put(l,label(String.valueOf(i+1),13,blue,true),36,40,0);
+   put(l,pair(text(s,"title"),text(s,"artist")),0,-2,1);
+   put(l,label(time(s.optLong("duration_secs")*1000),12,dim,false),47,40,0);
+   l.setOnClickListener(v->Playback.send(this,"play",k,idx));
+   TextView menu=button("⋯",false,()->actions(s,k,idx));menu.setTextSize(20);menu.setContentDescription("更多操作");put(l,menu,40,40,0);
+   l.setOnLongClickListener(v->{actions(s,k,idx);return true;});
+  }
+  if(end<a.length()){TextView more=button("查看更多",false,()->{});more.setOnClickListener(v->{body.removeView(v);append(k,a,end);});put(body,more,-1,46,0);}
+ }
+ void search(){
+  LinearLayout l=row();EditText e=new EditText(this);e.setText(query);e.setTextColor(ink);e.setTextSize(16);e.setHintTextColor(dim);e.setHint("歌曲、歌手");e.setSingleLine();e.setBackground(null);
+  e.setImeOptions(EditorInfo.IME_ACTION_SEARCH);put(l,e,0,44,1);
+  Runnable go=()->{
+   if(busy)return;query=e.getText().toString().trim();if(query.isEmpty())return;
+   getSystemService(InputMethodManager.class).hideSoftInputFromWindow(e.getWindowToken(),0);
+   busy=true;status="正在搜索…";render();
+   io.execute(()->{JSONObject r=call("search",query,0);runOnUiThread(()->{busy=false;status=r.optString("error",r.optInt("count")+" 首结果");if(!isDestroyed()&&tab==1&&!full)render();});});
+  };
+  e.setOnEditorActionListener((v,a,b)->{go.run();return true;});put(l,button("搜索",true,go),68,40,0);
+
+
+  head(status.isEmpty()?"输入歌名或歌手，点击搜索":status);if(!busy&&!status.isEmpty())songs("search");
+ }
+ void setting(String t,String op,String[] opts,int value){
+  tile(t,opts[value],"选择",()->new AlertDialog.Builder(this).setTitle(t).setItems(opts,(d,i)->{
+   call(op,"",i);if(op.equals("preset")&&Playback.live!=null&&!Playback.live.applyEq(i))toast("此设备暂不支持均衡器");render();
+  }).show());
+ }
+ void settings(){
+  head("外观与歌词");
+  tile("深色主题","切换界面配色",state.optBoolean("dark")?"已开启":"已关闭",()->{call("dark");render();});
+  tile("歌词翻译","有译文时同时显示",state.optBoolean("translate")?"已开启":"已关闭",()->{call("translate");render();});
+  head("播放");
+  setting("播放音质","quality",new String[]{"标准 128 kbps","高品质 320 kbps","无损 FLAC"},state.optInt("quality"));
+  setting("均衡器","preset",EQ,state.optInt("preset"));
+  head("歌曲下载");
+  setting("下载格式","download_format",Downloads.FORMATS,state.optInt("download_format"));
+  if(state.optInt("download_format")==0)setting("下载音质","download_quality",Downloads.QUALITY,state.optInt("download_quality"));
+  else tile("下载音质","仅保存原生 FLAC 文件","无损",()->toast("FLAC 仅在有无损原文件时可用"));
+  tile("下载目录",Downloads.label(Downloads.folder(this)),"更改",this::folderOptions);
+  head("本地缓存");
+  String[] limits=new String[101];limits[0]="不限";for(int i=1;i<=100;i++)limits[i]=i+" GB";
+  setting("最大缓存","limit",limits,state.optInt("limit"));
+  tile("清理缓存",call("cache").optString("size"),"清理",()->new AlertDialog.Builder(this).setTitle("清理已缓存的音频？").setMessage("保留歌单和本地导入的音乐。").setNegativeButton("取消",null).setPositiveButton("清理",(d,w)->{call("clear");render();}).show());
+  head("Rust Music  ·  0.5.1 内测版 3  ·  ARM64");
+  tile("系统媒体控制","在系统中管理通知和锁屏显示","管理",()->startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS").putExtra("android.provider.extra.APP_PACKAGE",getPackageName())));
+ }
+ void actions(JSONObject s,String k,int idx){
+  String[] options=k.equals("local")?new String[]{"播放","下载 · "+Downloads.description(state),"从本地列表移除"}:new String[]{"播放","下载 · "+Downloads.description(state)};
+  new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(options,(d,i)->{
+   if(i==0)Playback.send(this,"play",k,idx);else if(i==1)export(s);else remove(k,idx);
+  }).setNegativeButton("取消",null).show();
+ }
+ void folderOptions(){
+  if(Build.VERSION.SDK_INT<29){pickFolder();return;}
+  new AlertDialog.Builder(this).setTitle("下载目录").setItems(new String[]{"下载 / Rust Music","音乐 / Rust Music","选择其他文件夹…"},(d,i)->{
+   if(i==2)pickFolder();else{Downloads.change(this,i==0?"Download":"Music");render();}
+  }).show();
+ }
+ void pickFolder(){
+  try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(195),12);}
+  catch(ActivityNotFoundException e){toast("请启用系统文件管理器");}
+ }
+ void export(JSONObject song){
+  if(Downloads.folder(this).isEmpty()){pending=song;pickFolder();return;}
+  Downloads.queue(this,song,state);
+ }
+ void selectedFolder(int result,Intent data){
+  JSONObject song=pending;pending=null;
+  if(result!=RESULT_OK||data==null||data.getData()==null)return;
+  Uri uri=data.getData();
+  try{
+   int flags=data.getFlags()&3;
+   if((flags&2)==0)throw new SecurityException();
+   getContentResolver().takePersistableUriPermission(uri,flags);
+   Downloads.change(this,uri.toString());render();
+   if(song!=null)export(song);
+  }catch(Exception e){toast("无法获得长期写入权限，请改选可写入的子文件夹");}
+ }
+ void pick(){
+  startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(65),11);
+ }
+ protected void onActivityResult(int code,int result,Intent data){
+  super.onActivityResult(code,result,data);if(code==12){selectedFolder(result,data);return;}if(code!=11||result!=RESULT_OK||data==null)return;
+  ArrayList<Uri> uris=new ArrayList<>();ClipData clip=data.getClipData();
+  if(clip!=null)for(int i=0;i<clip.getItemCount();i++)uris.add(clip.getItemAt(i).getUri());else if(data.getData()!=null)uris.add(data.getData());
+  toast("正在读取音频信息");
+  io.execute(()->{
+   JSONArray items=new JSONArray();
+   for(Uri uri:uris){
+    String title="本地音乐",artist="未知歌手";long length=0;
+    try{getContentResolver().takePersistableUriPermission(uri,1);}catch(Exception e){try(android.content.res.AssetFileDescriptor fd=getContentResolver().openAssetFileDescriptor(uri,"r")){if(fd==null)continue;}catch(Exception failed){continue;}}
+    try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst())title=c.getString(0);}catch(Exception ignored){}
+    MediaMetadataRetriever r=new MediaMetadataRetriever();
+    try{
+     r.setDataSource(this,uri);String t=r.extractMetadata(7),a=r.extractMetadata(2);
+     if(t!=null)title=t;if(a!=null)artist=a;length=Long.parseLong(r.extractMetadata(9));
+    }catch(Exception ignored){}finally{try{r.release();}catch(Exception ignored){}}
+    items.put(obj("uri",uri.toString(),"title",title,"artist",artist,"duration",length));
+   }
+   JSONObject res=call("local",obj("items",items));runOnUiThread(()->{
+    if(isDestroyed())return;
+    if(items.length()==0||res.has("error")||res.optInt("local")==0)toast(res.optString("error","无法取得文件访问权限"));else open("local","本地音乐");
+   });
+  });
+ }
+ void image(LinearLayout l,int size){
+  cover=new ImageView(this);bg(cover,tint,Math.min(size/4,28));cover.setClipToOutline(true);cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+  cover.setImageResource(R.mipmap.app);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(dp(size),dp(size));p.gravity=17;l.addView(cover,p);
+ }
+ void controls(LinearLayout l,int size){
+  put(l,icon(R.drawable.prev,"上一首",()->Playback.send(this,"prev","",0)),size,size,0);
+  toggle=icon(R.drawable.play,"播放",()->Playback.send(this,"toggle","",0));bg(toggle,0xff526dc0,50);toggle.setColorFilter(Color.WHITE);
+  put(l,toggle,size,size,0);
+  put(l,icon(R.drawable.next,"下一首",()->Playback.send(this,"next","",0)),size,size,0);
+ }
+ void mini(JSONObject s){
+  LinearLayout wrap=box(false);wrap.setPadding(dp(12),0,dp(12),0);put(root,wrap,-1,70,0);
+  LinearLayout l=box(false);bg(l,paper,22);l.setPadding(dp(9),0,dp(5),0);put(wrap,l,-1,-1,0);image(l,50);
+  LinearLayout meta=pair("  "+text(s,"title"),"   "+text(s,"artist"));put(l,meta,0,-2,1);controls(l,44);
+  l.setOnClickListener(v->{full=true;render();});
+ }
+ void player(JSONObject s){
+  int size=Math.max(136,Math.min(295,(int)(getResources().getConfiguration().screenHeightDp*.32)));
+  image(body,size);gap(18);
+  LinearLayout l=box(false);put(body,l,-1,62,0);put(l,pair(text(s,"title"),text(s,"artist")),0,-2,1);
+  heart=button(state.optBoolean("fav")?"已收藏":"收藏",state.optBoolean("fav"),()->{call("heart");render();});put(l,heart,80,40,0);
+  lyric=label("",16,blue,true);lyric.setSingleLine(false);lyric.setGravity(17);put(body,lyric,-1,82,0);
+  seek=new SeekBar(this);put(body,seek,-1,38,0);seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+   public void onProgressChanged(SeekBar s,int p,boolean user){}
+   public void onStartTrackingTouch(SeekBar s){drag=true;}
+   public void onStopTrackingTouch(SeekBar s){if(Playback.live!=null)Playback.live.seek(s.getProgress());drag=false;}
+  });
+  elapsed=label("",13,dim,false);elapsed.setGravity(17);put(body,elapsed,-1,25,0);
+  LinearLayout bar=box(false);bar.setGravity(17);put(body,bar,-1,82,0);controls(bar,62);
+  LinearLayout foot=box(false);put(body,foot,-1,46,0);
+  put(foot,button(MODES[state.optInt("mode")],false,()->{call("mode");render();}),0,43,1);
+  put(foot,button("全部歌词",false,this::showLyrics),0,43,1);
+  put(foot,button("队列",false,()->{full=false;tab=2;open("","");}),0,43,1);
+  gap(10);put(body,button("下载 · "+Downloads.description(state),false,()->export(s)),-1,46,0);
+  put(body,label("  仅保存你有权下载的音频",12,dim,false),-1,36,0);
+ }
+ String line(JSONObject l){String sub=l.optString("sub","");return l.optString("text")+(state.optBoolean("translate")&&!sub.isEmpty()?"\n"+sub:"");}
+ void showLyrics(){
+  Playback p=Playback.live;if(p==null||p.lines==null||p.lines.length()==0){toast("暂无歌词");return;}
+  JSONArray a=p.lines;String[] items=new String[a.length()];for(int i=0;i<items.length;i++)items[i]=line(a.optJSONObject(i));
+  AlertDialog dialog=new AlertDialog.Builder(this).setTitle("歌词 · 点按跳转").setItems(items,(d,i)->{if(Playback.live==p&&p.lines==a)p.seek(a.optJSONObject(i).optLong("ms"));}).show();
+  dialog.getListView().setSelection(Math.max(0,lastLine-2));
+ }
+ final Runnable ticker=new Runnable(){public void run(){tick();h.postDelayed(this,400);}};
+ void tick(){
+  if(!Playback.failure.isEmpty()){toast(Playback.failure);Playback.failure="";}
+  if(revision!=Playback.revision){int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));return;}
+  if(toggle==null)return;
+  Playback p=Playback.live;boolean playing=p!=null&&p.want;
+  toggle.setImageResource(playing?R.drawable.pause:R.drawable.play);toggle.setContentDescription(playing?"暂停":"播放");
+  if(p!=null&&p.art!=null&&cover.getTag()!=p.art){cover.setImageBitmap(p.art);cover.setTag(p.art);}
+  if(!full)return;
+  int ms=p==null?0:p.pos(),len=p==null?0:p.duration;
+  if(!drag){seek.setMax(Math.max(1,len));seek.setProgress(ms);}
+  elapsed.setText(time(ms)+"    /    "+time(len));
+  if(p==null||p.lines==null||p.lines.length()==0){lyric.setText(p==null?"点击播放":p.lines==null?"正在加载…":"暂无歌词");return;}
+  int i=-1;while(i+1<p.lines.length()&&p.lines.optJSONObject(i+1).optLong("ms")<=ms)i++;
+  if(i!=lastLine){lastLine=i;lyric.setText(line(p.lines.optJSONObject(Math.max(0,i))));}
+ }
+}

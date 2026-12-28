@@ -1,6 +1,6 @@
 [package]
 name = "rust-music"
-version = "0.5.2"
+version = "0.5.3"
 repository = "https://github.com/Mr-Yao1/rust-music"
 edition = "2021"
 license = "GPL-3.0-only"
@@ -21,6 +21,9 @@ raw-window-handle = "0.6"
 tray-icon = "0.19"
 global-hotkey = "0.6"
 qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [profile.release]
 opt-level = "s"

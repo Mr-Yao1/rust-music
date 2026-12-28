@@ -213,6 +213,8 @@ pub struct Settings {
     pub cache_gb: u32,
     pub eq: crate::eq::Settings,
     pub quality: Quality,
+    pub download_quality: Quality,
+    pub download_dir: Option<std::path::PathBuf>,
     pub volume: f32,
     pub dark_mode: bool,
     pub play_mode: PlayMode,
@@ -241,6 +243,8 @@ impl Default for Settings {
             cache_gb: 0,
             eq: Default::default(),
             quality: Quality::Q320k,
+            download_quality: Quality::Q320k,
+            download_dir: None,
             volume: 0.75,
             dark_mode: false,
             play_mode: PlayMode::ListLoop,
@@ -276,6 +280,8 @@ fn legacy_settings() {
     for field in [
         "eq",
         "cache_gb",
+        "download_dir",
+        "download_quality",
         "color",
         "sub_size",
         "sub_color",
@@ -287,6 +293,8 @@ fn legacy_settings() {
     let old: Settings = serde_json::from_value(data).unwrap();
     assert_eq!(old.floating_lyrics_size, 22.);
     assert_eq!(old.cache_gb, 0);
+    assert_eq!(old.download_quality, Quality::Q320k);
+    assert!(old.download_dir.is_none());
     assert!(!old.eq.enabled);
 }
 

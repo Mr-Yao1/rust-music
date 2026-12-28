@@ -36,6 +36,9 @@ enum NavTab {
 }
 
 enum BgMsg {
+    Folder(Result<Option<PathBuf>, ()>),
+    DownloadProgress(String),
+    DownloadDone(String, String, Result<PathBuf, String>),
     UpdateChecked(crate::update::Status),
     UpdateReady(crate::installer::Download),
     SearchDone(u64, Vec<Song>),
@@ -170,6 +173,10 @@ pub struct MusicApp {
     lyrics_key: Option<String>,
 
     status_msg: String,
+    downloads: std::collections::HashSet<String>,
+    download_tx: Sender<(Song, Quality, PathBuf, Lang)>,
+    download_notice: Option<(String, Option<PathBuf>)>,
+    picking: bool,
     error_msg: Option<String>,
 
     seeking_pos: Option<f64>,
@@ -206,6 +213,32 @@ impl MusicApp {
         *audio.eq.lock().unwrap() = saved.settings.eq;
         let (smtc_tx, smtc_rx) = channel();
         let (bg_tx, bg_rx) = channel();
+        let (download_tx, rx) = channel::<(Song, Quality, PathBuf, Lang)>();
+        let tx = bg_tx.clone();
+        let repaint = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            for (song, q, dir, lang) in rx {
+                let report = |n| {
+                    let msg = format!(
+                        "{} · {} · {}",
+                        t(lang, "正在下载", "Downloading"),
+                        song.title,
+                        storage::format_bytes(n)
+                    );
+                    let _ = tx.send(BgMsg::DownloadProgress(msg));
+                    repaint.request_repaint();
+                };
+                report(0);
+                let result = crate::downloads::download(&song, q, &dir, lang, report);
+                if tx
+                    .send(BgMsg::DownloadDone(song.unique_key(), song.title, result))
+                    .is_err()
+                {
+                    break;
+                }
+                repaint.request_repaint();
+            }
+        });
         let tray = TrayController::new(lang, cc);
         let hotkeys = HotkeyController::new(saved.settings.global_hotkeys);
         let mut lazy_fonts = LazyFonts::new();
@@ -279,6 +312,10 @@ impl MusicApp {
             lyrics: Vec::new(),
             lyrics_key: None,
             status_msg,
+            downloads: Default::default(),
+            download_tx,
+            download_notice: None,
+            picking: false,
             error_msg: None,
             seeking_pos: None,
             last_smtc_state: (false, false, String::new()),
@@ -668,6 +705,48 @@ impl MusicApp {
         let lang = self.lang();
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::Folder(folder) => {
+                    self.picking = false;
+                    match folder {
+                        Ok(Some(p)) if crate::downloads::prepare(&p).is_ok() => {
+                            self.saved.settings.download_dir = Some(p);
+                            self.persist();
+                        }
+                        Ok(None) => {}
+                        _ => {
+                            self.download_notice = Some((
+                                t(
+                                    lang,
+                                    "请选择缓存目录以外的可用文件夹",
+                                    "Choose a valid folder outside the cache",
+                                )
+                                .into(),
+                                None,
+                            ))
+                        }
+                    }
+                }
+                BgMsg::DownloadProgress(msg) => self.download_notice = Some((msg, None)),
+                BgMsg::DownloadDone(key, title, result) => {
+                    self.downloads.remove(&key);
+                    self.download_notice = Some(match result {
+                        Ok(file) => (
+                            format!(
+                                "{} · {}",
+                                t(lang, "下载完成", "Saved"),
+                                file.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            file.parent().map(PathBuf::from),
+                        ),
+                        Err(err) => (
+                            format!(
+                                "{} · {title} · {err}",
+                                t(lang, "下载失败", "Download failed")
+                            ),
+                            None,
+                        ),
+                    });
+                }
                 BgMsg::UpdateChecked(status) => self.update_status = status,
                 BgMsg::UpdateReady(file) => {
                     let installed = storage::save_for_update(&self.saved)
@@ -1179,6 +1258,7 @@ impl MusicApp {
         let current_key = self.current_song.as_ref().map(|s| s.unique_key());
         let mut play_idx: Option<usize> = None;
         let mut fav_song: Option<Song> = None;
+        let mut save_idx = None;
         let mut remove_idx: Option<usize> = None;
 
         if songs.is_empty() {
@@ -1356,6 +1436,67 @@ impl MusicApp {
                         .response;
 
                     let clicked = ui.interact(resp.rect, row_id, Sense::click());
+                    clicked.context_menu(|ui| {
+                        ui.set_min_width(184.);
+                        ui.spacing_mut().button_padding = Vec2::new(10., 7.);
+                        if ui.button(t(lang, "播放", "Play")).clicked() {
+                            play_idx = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(if is_fav {
+                                t(lang, "取消收藏", "Unfavorite")
+                            } else {
+                                t(lang, "收藏单曲", "Favorite")
+                            })
+                            .clicked()
+                        {
+                            fav_song = Some(song.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let active = self.downloads.contains(&song.unique_key());
+                        let caption = if active {
+                            t(lang, "已加入下载队列", "Already queued").to_owned()
+                        } else {
+                            format!(
+                                "{}    ·    {}",
+                                t(lang, "下载歌曲", "Download"),
+                                self.saved.settings.download_quality.label(lang)
+                            )
+                        };
+                        if ui
+                            .add_enabled(!active, egui::Button::new(caption))
+                            .clicked()
+                        {
+                            save_idx = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(t(lang, "打开下载目录", "Open download folder"))
+                            .clicked()
+                        {
+                            if !crate::downloads::open(&crate::downloads::location(
+                                &self.saved.settings.download_dir,
+                            )) {
+                                self.download_notice = Some((
+                                    t(lang, "无法打开下载目录", "Cannot open folder").into(),
+                                    None,
+                                ));
+                            }
+                            ui.close_menu();
+                        }
+                        if allow_remove && self.nav != NavTab::Favorites {
+                            ui.separator();
+                            if ui
+                                .button(t(lang, "从列表移除", "Remove from list"))
+                                .clicked()
+                            {
+                                remove_idx = Some(i);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     if clicked.double_clicked() {
                         play_idx = Some(i);
                     }
@@ -1363,6 +1504,27 @@ impl MusicApp {
                 }
             });
 
+        if let Some(i) = save_idx {
+            let song = &songs[i];
+            let settings = &self.saved.settings;
+            if self
+                .download_tx
+                .send((
+                    song.clone(),
+                    settings.download_quality,
+                    crate::downloads::location(&settings.download_dir),
+                    lang,
+                ))
+                .is_ok()
+            {
+                self.downloads.insert(song.unique_key());
+            } else {
+                self.download_notice = Some((
+                    t(lang, "下载服务不可用", "Download unavailable").into(),
+                    None,
+                ));
+            }
+        }
         if let Some(i) = play_idx {
             self.play_from_list(songs, i, ctx);
         }
@@ -2451,6 +2613,73 @@ impl MusicApp {
                     dirty = true;
                 }
                 ui.add_space(10.);
+                section(ui, pal, tr("歌曲下载", "Downloads"));
+                let mut q = values
+                    .iter()
+                    .position(|v| *v == s.download_quality)
+                    .unwrap_or(1);
+                setting_row(ui, pal, tr("下载音质", "Download quality"), "", |ui| {
+                    segments(ui, pal, &mut q, &values.map(|v| v.label(lang)), 89.)
+                });
+                if values[q] != s.download_quality {
+                    s.download_quality = values[q];
+                    dirty = true;
+                }
+                let folder = crate::downloads::location(&s.download_dir);
+                let path = folder.display().to_string();
+                let chars = (ui.available_width() - 230.).max(80.) as usize / 12;
+                let summary = if path.chars().count() > chars {
+                    format!(
+                        "…{}",
+                        path.chars()
+                            .skip(path.chars().count() - chars)
+                            .collect::<String>()
+                    )
+                } else {
+                    path.clone()
+                };
+                setting_row(
+                    ui,
+                    pal,
+                    tr("下载目录", "Download folder"),
+                    &summary,
+                    |ui| {
+                        if ui
+                            .add_enabled_ui(!self.picking, |ui| {
+                                pill_button(ui, pal, tr("更改目录", "Change"), true)
+                            })
+                            .inner
+                            .on_hover_text(&path)
+                            .clicked()
+                        {
+                            self.picking = true;
+                            let tx = self.bg_tx.clone();
+                            let dir = folder.clone();
+                            let ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(BgMsg::Folder(crate::downloads::pick(&dir)));
+                                ctx.request_repaint();
+                            });
+                        }
+                        if pill_button(ui, pal, tr("打开", "Open"), false)
+                            .on_hover_text(&path)
+                            .clicked()
+                            && !crate::downloads::open(&folder)
+                        {
+                            self.download_notice =
+                                Some((tr("无法打开下载目录", "Cannot open folder").into(), None));
+                        }
+                    },
+                );
+                ui.label(
+                    RichText::new(tr(
+                        "右击歌曲可下载有权保存的音频，实际音质取决于音源。",
+                        "Right-click to save authorized tracks. Quality depends on the source.",
+                    ))
+                    .size(12.)
+                    .color(pal.dim),
+                );
+                ui.add_space(10.);
                 section(ui, pal, tr("桌面歌词", "Desktop lyrics"));
                 dirty |= toggle_row(
                     ui,
@@ -3277,6 +3506,46 @@ impl eframe::App for MusicApp {
                             });
                             ui.add_space(12.);
                         }
+                        if let Some((msg, dir)) = self.download_notice.clone() {
+                            egui::Frame::new()
+                                .fill(pal.accent_soft)
+                                .corner_radius(12.)
+                                .inner_margin(Margin::symmetric(12, 5))
+                                .show(ui, |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.download_notice = None;
+                                        }
+                                        if let Some(path) = dir {
+                                            if pill_button(
+                                                ui,
+                                                pal,
+                                                t(lang, "打开目录", "Open folder"),
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                crate::downloads::open(&path);
+                                            }
+                                        }
+                                        if self.downloads.len() > 1 {
+                                            ui.label(format!(
+                                                "{} {}",
+                                                t(lang, "队列", "Queue"),
+                                                self.downloads.len()
+                                            ));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.).color(pal.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(msg);
+                                    });
+                                });
+                            ui.add_space(6.);
+                        }
                         if let Some(err) = self.error_msg.clone().or_else(|| snap.error.clone()) {
                             egui::Frame::new()
                                 .fill(Color32::from_rgba_unmultiplied(235, 87, 87, 30))
@@ -3892,4 +4161,66 @@ fn badge(ui: &mut egui::Ui, p: Platform) {
 fn fmt_secs(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+#[test]
+fn right_click_offers_download_and_waits_for_selection() {
+    use egui::{Event, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let mut app = MusicApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+    let (tx, rx) = channel();
+    app.download_tx = tx;
+    app.nav = NavTab::Playlists;
+    let songs = [Song {
+        platform: Platform::Netease,
+        id: "demo".into(),
+        title: "Demo".into(),
+        artist: "Artist".into(),
+        album: String::new(),
+        duration_secs: 30,
+        cover_url: None,
+    }];
+    let mut frame = |pos: egui::Pos2, button: PointerButton, pressed: Option<bool>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(940., 600.))),
+            ..Default::default()
+        };
+        input.events.push(Event::PointerMoved(pos));
+        if let Some(pressed) = pressed {
+            input.events.push(Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_song_table(ui, &songs, true, palette(false), false, ctx)
+            });
+        })
+    };
+    let pos = egui::pos2(154., 26.);
+    for down in [None, Some(true), Some(false), None] {
+        let _ = frame(pos, PointerButton::Secondary, down);
+    }
+    let out = frame(pos, PointerButton::Secondary, None);
+    let mut point = None;
+    for shape in out.shapes {
+        if let egui::Shape::Text(t) = shape.shape {
+            if t.galley.text().contains("下载歌曲") {
+                point = Some(t.pos + t.galley.size() * 0.5);
+            }
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    let menu = point.expect("download menu missing");
+    for down in [None, Some(true), Some(false)] {
+        let _ = frame(menu, PointerButton::Primary, down);
+    }
+    let (s, q, dir, _) = rx.try_recv().expect("download wasn't queued");
+    assert_eq!(s, songs[0]);
+    assert_eq!(q, Quality::Q320k);
+    assert!(dir.is_absolute());
+    assert!(rx.try_recv().is_err());
 }

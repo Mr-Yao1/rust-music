@@ -185,7 +185,7 @@ fn find_cross_match(target: &Song, dest: Platform) -> Option<Song> {
         .map(|(_, s)| s)
 }
 
-fn resolve_url_for_song(client: &Client, song: &Song, quality: Quality) -> Option<ResolvedAudio> {
+pub(crate) fn resolve_url_for_song(client: &Client, song: &Song, quality: Quality) -> Option<ResolvedAudio> {
     let q = quality.as_str().to_string();
     match song.platform {
         Platform::Kuwo => {
