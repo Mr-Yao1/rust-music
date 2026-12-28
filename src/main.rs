@@ -4,6 +4,7 @@ mod appearance;
 mod auth;
 mod eq;
 mod i18n;
+mod installer;
 mod lyrics_win;
 mod model;
 mod player;
@@ -93,9 +94,11 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Rust Music",
         options,
         Box::new(|cc| Ok(Box::new(ui::MusicApp::new(cc)))),
-    )
+    );
+    installer::restart();
+    result
 }

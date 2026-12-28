@@ -8,7 +8,9 @@ pub fn app_dir() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     if let Some(dir) = exe_dir {
         // Keep data next to project if running inside target/release or target/debug
-        if dir.ends_with("release") || dir.ends_with("debug") {
+        if (dir.ends_with("release") || dir.ends_with("debug"))
+            && dir.parent().is_some_and(|p| p.ends_with("target"))
+        {
             if let Some(proj) = dir.parent().and_then(|p| p.parent()) {
                 return proj.join("data");
             }
@@ -47,6 +49,22 @@ pub fn load_state() -> SavedData {
     SavedData::default()
 }
 
+pub fn save_for_update(data: &SavedData) -> std::io::Result<()> {
+    let path = state_file();
+    if path.try_exists()? {
+        let old = fs::read(&path)?;
+        serde_json::from_slice::<SavedData>(&old)?;
+    }
+    ensure_dirs();
+    let tmp = path.with_extension(format!("update-{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(data)?;
+    let mut f = fs::File::create_new(&tmp)?;
+    use std::io::Write;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
+}
 pub fn save_state(data: &SavedData) {
     ensure_dirs();
     if let Ok(json) = serde_json::to_string_pretty(data) {

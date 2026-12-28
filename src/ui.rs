@@ -37,6 +37,7 @@ enum NavTab {
 
 enum BgMsg {
     UpdateChecked(crate::update::Status),
+    UpdateReady(crate::installer::Download),
     SearchDone(u64, Vec<Song>),
     AudioReady {
         req_id: u64,
@@ -232,7 +233,14 @@ impl MusicApp {
             hotkeys,
             bg_tx,
             bg_rx,
-            nav: NavTab::Search,
+            nav: if matches!(
+                std::env::args().nth(1).as_deref(),
+                Some("--updated" | "--update-failed")
+            ) {
+                NavTab::Settings
+            } else {
+                NavTab::Search
+            },
             search_input: String::new(),
             search_filter: SearchFilter::All,
             search_results: Vec::new(),
@@ -293,7 +301,13 @@ impl MusicApp {
             font_error,
             startup: crate::appearance::startup_enabled(),
             startup_error: false,
-            update_status: crate::update::Status::Idle,
+            update_status: match std::env::args().nth(1).as_deref() {
+                Some("--updated") => crate::update::Status::Updated,
+                Some("--update-failed") => {
+                    crate::update::Status::InstallError(crate::installer::Failure::Restart)
+                }
+                _ => crate::update::Status::Idle,
+            },
         };
         apply_theme(&cc.egui_ctx, app.saved.settings.dark_mode);
         if !app.saved.history.is_empty() {
@@ -649,6 +663,20 @@ impl MusicApp {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
                 BgMsg::UpdateChecked(status) => self.update_status = status,
+                BgMsg::UpdateReady(file) => {
+                    let installed = storage::save_for_update(&self.saved)
+                        .map_err(|_| crate::installer::Failure::State)
+                        .and_then(|_| crate::installer::install(file));
+                    match installed {
+                        Ok(()) => {
+                            self.audio.stop();
+                            self.force_quit = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                            return;
+                        }
+                        Err(err) => self.update_status = crate::update::Status::InstallError(err),
+                    }
+                }
                 BgMsg::SearchDone(seq, results) => {
                     if seq == self.search_seq {
                         self.searching = false;
@@ -2127,6 +2155,34 @@ impl MusicApp {
                 section(ui, pal, tr("基本设置", "General"));
                 use crate::update::{self, Status};
                 let detail = match &self.update_status {
+                    Status::Updated => tr("已更新并重启", "Updated and restarted").into(),
+                    Status::Downloading(100) => {
+                        tr("正在校验并准备重启…", "Verifying and restarting…").into()
+                    }
+                    Status::Downloading(pct) => format!("{} {pct}%", tr("正在下载", "Downloading")),
+                    Status::InstallError(err) => {
+                        use crate::installer::Failure::*;
+                        match err {
+                            Network => tr("下载失败，请稍后重试", "Download failed. Retry later."),
+                            Signature => tr(
+                                "签名校验失败，已取消更新",
+                                "Signature invalid. Update canceled.",
+                            ),
+                            State => tr(
+                                "无法保存数据，已取消更新",
+                                "Could not save data. Update canceled.",
+                            ),
+                            Storage => tr(
+                                "无法替换程序，请检查目录权限",
+                                "Cannot replace app. Check permissions.",
+                            ),
+                            Restart => tr(
+                                "新版启动失败，已恢复旧版",
+                                "Startup failed. Previous version restored.",
+                            ),
+                        }
+                        .to_string()
+                    }
                     Status::Idle => {
                         tr("从 GitHub 检查稳定版本", "Check stable releases on GitHub").to_string()
                     }
@@ -2154,14 +2210,36 @@ impl MusicApp {
                     &detail,
                     |ui| {
                         if let Status::Available(tag) = &self.update_status {
-                            if pill_button(ui, pal, tr("查看新版", "View release"), true).clicked()
+                            if pill_button(ui, pal, tr("一键更新", "Update now"), true)
+                                .on_hover_text(tr(
+                                    "下载并校验后自动重启，保留歌单和设置",
+                                    "Verify and restart with playlists and settings preserved",
+                                ))
+                                .clicked()
                             {
-                                ctx.open_url(egui::OpenUrl::new_tab(format!(
-                                    "{}/tag/{}",
-                                    update::releases(),
-                                    tag
-                                )));
+                                let tag = tag.clone();
+                                self.update_status = Status::Downloading(0);
+                                let tx = self.bg_tx.clone();
+                                let ctx = ctx.clone();
+                                thread::spawn(move || {
+                                    let result = crate::installer::download(&tag, |n| {
+                                        let _ =
+                                            tx.send(BgMsg::UpdateChecked(Status::Downloading(n)));
+                                        ctx.request_repaint();
+                                    });
+                                    let msg = match result {
+                                        Ok(file) => BgMsg::UpdateReady(file),
+                                        Err(err) => BgMsg::UpdateChecked(Status::InstallError(err)),
+                                    };
+                                    let _ = tx.send(msg);
+                                    ctx.request_repaint();
+                                });
                             }
+                            return;
+                        }
+                        if matches!(self.update_status, Status::Downloading(_)) {
+                            ui.spinner();
+                            return;
                         }
                         let busy = self.update_status == Status::Checking;
                         if ui
@@ -2696,6 +2774,10 @@ impl eframe::App for MusicApp {
         }
 
         self.poll_background(ctx);
+        if self.force_quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         self.poll_qr(ctx);
         self.poll_smtc(ctx);
         self.poll_tray_and_hotkeys(ctx);

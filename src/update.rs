@@ -14,6 +14,9 @@ pub enum Status {
     NoRelease,
     Unconfigured,
     Failed,
+    Downloading(u8),
+    InstallError(crate::installer::Failure),
+    Updated,
 }
 
 pub fn releases() -> String {
@@ -35,6 +38,9 @@ fn version(tag: &str) -> Option<[u64; 3]> {
     fields.next().is_none().then_some(parts)
 }
 
+pub fn newer(tag: &str, current: &str) -> bool {
+    matches!((version(tag),version(current)),(Some(a),Some(b)) if a>b)
+}
 fn classify(repo: &str, location: &str, installed: &str) -> Status {
     let Some(path) = repo.strip_prefix("https://github.com/") else {
         return Status::Failed;

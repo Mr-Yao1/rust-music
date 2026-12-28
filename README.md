@@ -8,16 +8,21 @@ Windows 桌面音乐播放器，用 Rust、egui 和 rodio 构建。可以在桌�
 
 ## 开始使用
 
-在仓库的 [Releases](https://github.com/Mr-Yao1/rust-music/releases/latest) 页面下载 Windows x64 压缩包，解压到有写入权限的文件夹，运行 `rust-music.exe`。程序不需要安装。默认关闭窗口后仍会在托盘运行，完全退出请使用托盘菜单。
+在仓库的 [Releases](https://github.com/Mr-Yao1/rust-music/releases/latest) 页面下载以 `-setup.exe` 结尾的 Windows x64 安装包。安装时可以选择盘符和当前用户可写的目录，并勾选「创建桌面快捷方式」。也可以下载 ZIP 便携版，解压后运行 `rust-music.exe`。默认关闭窗口后仍会在托盘运行，完全退出请使用托盘菜单。
 
 - **播放与歌单**　搜索歌曲、歌手或专辑，收藏歌曲，按网易云歌单链接或 ID 导入。第三方接口可用性、账号权限和地区可能影响结果。
 - **桌面歌词**　点击底部的「桌」打开悬浮窗。鼠标移到歌词上可切歌、暂停、调字号和换色。没有平台译文时会显示下一句。
 - **均衡器**　可用七组预设，或拖动 31 Hz 到 16 kHz 的十个频段。双击控制点归零。出现失真时请降低前置增益。
 - **缓存**　可按整数 GB 限制容量，默认不限。超出限制时优先清理旧文件，保留当前曲目。
-- **设置 → 常规**　管理桌面歌词、全局快捷键、托盘和 Windows 登录启动项。点击「检查更新」只查询 GitHub 稳定版，有新版时可打开发布页。程序不会自行替换可执行文件。
+- **设置 → 常规**　管理桌面歌词、全局快捷键、托盘和 Windows 登录启动项。点击「检查更新」查询 GitHub 稳定版。出现「一键更新」后点击即可下载、验证签名并重启，当前播放会中断。
 - **设置 → 外观**　切换主题、背景、强调色、字体和动画。实时模糊效果依赖 Windows 桌面合成环境。
 
-升级时先从托盘退出，用新版本替换原程序，保留原来的 `data` 目录。
+## 安装和更新
+
+- 从 v0.4.0 升级时请先从托盘退出，运行一次新版安装包。可在「安装选项」选择旧版的 `data` 文件夹，导入 `state.json`。使用项目源码构建的旧版本通常把它保存在项目根目录下的 `data` 中。
+- 安装目录已有 `data/state.json` 时原数据优先，不会覆盖。跨目录导入不会搬移缓存。卸载时保留用户数据。
+- 从 v0.5.0 起，程序内更新只替换当前 EXE，不要求管理员权限。新版本必须由同一发布密钥签名。文件校验失败时不替换，启动失败或启动后 10 秒内异常退出时尝试恢复旧版，原程序备份为同目录下的 `.bak` 文件。
+- 应用内签名校验和 Windows Authenticode 是不同的机制。请从本仓库下载首次安装包并核对发布页的 SHA256SUMS.txt。
 
 ## 快捷键
 
@@ -47,6 +52,20 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 ```
 
 产物位于 `target/release/rust-music.exe`。图标由 `build.rs` 从 `assets/R.ico` 嵌入。发布新版本时，保持 Cargo 版本与 GitHub Release 标签一致，例如 `0.4.0` 对应 `v0.4.0`。
+
+## 打包与发布
+
+使用 PowerShell 7、Node.js 18+ 和 NSIS 3.12 Unicode。准备一个 dist 目录，将编译好的程序和第三方许可汇总放入其中。在项目目录执行以下命令，版本号应与 Cargo.toml 一致。
+
+```powershell
+$dist = (Resolve-Path dist).Path
+.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.5.0
+makensis /INPUTCHARSET UTF8 /DVERSION=0.5.0 "/DDIST=$dist" packaging\windows.nsi
+```
+
+打包时需要 `dist/THIRD-PARTY-NOTICES.txt`。GitHub Release 须附同名的 `rust-music.exe`、`rust-music.exe.sig` 和对应源码，标签格式为 `v主版本.次版本.补丁`。正式签名私钥仅保存在发布者电脑的 `.signing` 目录，由 Windows 当前用户保护，请勿上传。
+
+独立分支需更改 Cargo.toml 中的仓库地址，移除分支内的上游公钥，使用 `tools/sign-update.ps1 -Initialize` 生成自己的密钥对，再构建首版。只提交公钥 `assets/update-key.bin`。不同密钥签名的版本无法互相自动更新。
 
 ## 许可证
 
