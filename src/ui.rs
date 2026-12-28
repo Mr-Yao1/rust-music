@@ -40,6 +40,7 @@ enum BgMsg {
     Folder(Result<Option<PathBuf>, ()>),
     DownloadProgress(String),
     DownloadDone(String, String, Result<PathBuf, String>),
+    AutomaticCheck(crate::update::Status),
     UpdateChecked(crate::update::Status),
     UpdateReady(crate::installer::Download),
     SearchDone(u64, Vec<Song>),
@@ -203,6 +204,8 @@ pub struct MusicApp {
     font_error: bool,
     startup: bool,
     startup_error: bool,
+    next_update_check: Instant,
+    update_notice: bool,
     update_status: crate::update::Status,
 }
 
@@ -349,6 +352,8 @@ impl MusicApp {
             font_error,
             startup: crate::appearance::startup_enabled(),
             startup_error: false,
+            next_update_check: Instant::now() + Duration::from_secs(6),
+            update_notice: false,
             update_status: match std::env::args().nth(1).as_deref() {
                 Some("--updated") => crate::update::Status::Updated,
                 Some("--update-failed") => {
@@ -789,6 +794,7 @@ impl MusicApp {
                         ),
                     });
                 }
+                BgMsg::AutomaticCheck(status) => self.finish_auto_check(status),
                 BgMsg::UpdateChecked(status) => self.update_status = status,
                 BgMsg::UpdateReady(file) => {
                     let installed = storage::save_for_update(&self.saved)
@@ -2497,6 +2503,90 @@ impl MusicApp {
             self.persist();
         }
     }
+    fn check_update(&mut self, ctx: &egui::Context, automatic: bool) {
+        use crate::update::Status;
+        if matches!(
+            self.update_status,
+            Status::Checking | Status::Downloading(_)
+        ) {
+            return;
+        }
+        self.next_update_check = Instant::now() + Duration::from_secs(86400);
+        self.update_status = Status::Checking;
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let status = crate::update::check();
+            let _ = tx.send(if automatic {
+                BgMsg::AutomaticCheck(status)
+            } else {
+                BgMsg::UpdateChecked(status)
+            });
+            ctx.request_repaint();
+        });
+    }
+    fn finish_auto_check(&mut self, status: crate::update::Status) {
+        use crate::update::Status;
+        if self.update_status != Status::Checking {
+            return;
+        }
+        if !self.saved.settings.auto_update_check {
+            self.update_status = Status::Idle;
+            return;
+        }
+        self.update_status = match status {
+            Status::Available(tag) => {
+                self.update_notice = true;
+                #[cfg(windows)]
+                if self.saved.settings.last_update_alert != tag
+                    && self
+                        .tray
+                        .as_ref()
+                        .is_some_and(|tray| tray.notify_release(&tag, self.lang()))
+                {
+                    self.saved.settings.last_update_alert = tag.clone();
+                    self.persist();
+                }
+                Status::Available(tag)
+            }
+            Status::Failed | Status::NoRelease => {
+                self.next_update_check = Instant::now() + Duration::from_secs(3600);
+                Status::Idle
+            }
+            other => other,
+        };
+    }
+    fn update_banner(&mut self, ui: &mut egui::Ui, pal: Pal) {
+        if !self.update_notice
+            || !self.saved.settings.auto_update_check
+            || (self.nav == NavTab::Settings && !self.appearance_open)
+        {
+            return;
+        }
+        let crate::update::Status::Available(tag) = &self.update_status else {
+            return;
+        };
+        let lang = self.lang();
+        let title = format!("{}  {tag}", t(lang, "发现新版本", "New release"));
+        island_card(pal, 10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong().color(pal.accent));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_button(ui, pal, t(lang, "查看更新", "View update"), true).clicked()
+                    {
+                        self.nav = NavTab::Settings;
+                        self.appearance_open = false;
+                        self.update_notice = false;
+                    }
+                    if pill_button(ui, pal, t(lang, "稍后", "Later"), false).clicked() {
+                        self.update_notice = false;
+                    }
+                });
+            });
+        });
+        ui.add_space(8.);
+    }
     fn render_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
         let lang = self.lang();
         let tr = |zh, en| t(lang, zh, en);
@@ -2625,18 +2715,25 @@ impl MusicApp {
                             .inner
                             .clicked()
                         {
-                            self.update_status = Status::Checking;
-                            let tx = self.bg_tx.clone();
-                            let ctx = ctx.clone();
-                            thread::spawn(move || {
-                                let result = update::check();
-                                let _ = tx.send(BgMsg::UpdateChecked(result));
-                                ctx.request_repaint();
-                            });
+                            self.check_update(ctx, false);
                         }
                     },
                 );
 
+                if toggle_row(
+                    ui,
+                    pal,
+                    tr("自动检查更新", "Automatically check for updates"),
+                    tr(
+                        "启动后及运行期间每天检查，发现新版时提醒",
+                        "Check on startup and daily. Notify when available.",
+                    ),
+                    &mut self.saved.settings.auto_update_check,
+                ) {
+                    self.next_update_check = Instant::now() + Duration::from_secs(2);
+                    self.update_notice = false;
+                    self.persist();
+                }
                 let mut language = (lang == Lang::En) as usize;
                 setting_row(ui, pal, tr("语言", "Language"), "", |ui| {
                     segments(ui, pal, &mut language, &["简体中文", "English"], 89.)
@@ -3238,6 +3335,20 @@ impl eframe::App for MusicApp {
         }
 
         self.poll_background(ctx);
+        if self.saved.settings.auto_update_check
+            && Instant::now() >= self.next_update_check
+            && matches!(
+                self.update_status,
+                crate::update::Status::Idle
+                    | crate::update::Status::Current
+                    | crate::update::Status::Failed
+                    | crate::update::Status::NoRelease
+                    | crate::update::Status::Updated
+                    | crate::update::Status::Available(_)
+            )
+        {
+            self.check_update(ctx, true);
+        }
         if self.force_quit {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -3613,6 +3724,7 @@ impl eframe::App for MusicApp {
                                 });
                             ui.add_space(6.);
                         }
+                        self.update_banner(ui, pal);
                         if let Some(err) = self.error_msg.clone().or_else(|| snap.error.clone()) {
                             egui::Frame::new()
                                 .fill(Color32::from_rgba_unmultiplied(235, 87, 87, 30))
@@ -4313,4 +4425,34 @@ fn right_click_offers_download_and_waits_for_selection() {
     assert_eq!(q, Quality::Q320k);
     assert!(dir.is_absolute());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn automatic_check_respects_preferences_and_installation() {
+    use crate::update::Status;
+    let ctx = egui::Context::default();
+    let mut app = MusicApp::new(&eframe::CreationContext::_new_kittest(ctx));
+    app.tray = None;
+    app.saved.settings.auto_update_check = false;
+    app.update_status = Status::Checking;
+    app.finish_auto_check(Status::Available("v2.0.0".into()));
+    assert!(!app.update_notice);
+    assert_eq!(app.update_status, Status::Idle);
+    app.saved.settings.auto_update_check = true;
+    app.update_status = Status::Checking;
+    app.finish_auto_check(Status::Failed);
+    assert_eq!(app.update_status, Status::Idle);
+    assert!(
+        app.next_update_check
+            .duration_since(Instant::now())
+            .as_secs()
+            >= 3598
+    );
+    app.update_status = Status::Downloading(25);
+    app.finish_auto_check(Status::Available("v2.0.0".into()));
+    assert_eq!(app.update_status, Status::Downloading(25));
+    app.update_status = Status::Checking;
+    app.finish_auto_check(Status::Available("v2.0.0".into()));
+    assert!(app.update_notice);
+    assert_eq!(app.update_status, Status::Available("v2.0.0".into()));
 }

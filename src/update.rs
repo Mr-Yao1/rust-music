@@ -1,4 +1,4 @@
-//! Manual checks use GitHub's public latest-release redirect. No API key or account is needed.
+//! Automatic and manual checks use GitHub's public latest-release redirect. No API key or account is needed.
 use reqwest::{blocking::Client, header::LOCATION, redirect::Policy, StatusCode};
 use std::time::Duration;
 

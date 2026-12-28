@@ -35,6 +35,67 @@ pub struct TrayController {
 }
 
 impl TrayController {
+    #[cfg(windows)]
+    pub fn notify_release(&self, tag: &str, lang: Lang) -> bool {
+        use windows::{
+            core::w,
+            Win32::{
+                Foundation::HWND,
+                UI::{
+                    Shell::*,
+                    WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId},
+                },
+            },
+        };
+        // tray-icon 0.19 allocates its default public ID immediately before
+        // the Shell ID. Only address the tray window owned by this process.
+        let Some(id) = self
+            ._tray
+            .id()
+            .0
+            .parse::<u32>()
+            .ok()
+            .and_then(|v| v.checked_add(1))
+        else {
+            return false;
+        };
+        let mut hwnd = HWND::default();
+        unsafe {
+            loop {
+                hwnd = FindWindowExW(None, hwnd, w!("tray_icon_app"), None);
+                if hwnd.0 == 0 {
+                    return false;
+                }
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == std::process::id() {
+                    break;
+                }
+            }
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as _,
+                hWnd: hwnd,
+                uID: id,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_INFO,
+                ..Default::default()
+            };
+            let title = format!("Rust Music · {tag}");
+            let body = t(
+                lang,
+                "发现新版本，打开 Rust Music → 设置 → 常规即可更新。",
+                "An update is available. Open Rust Music → Settings → General.",
+            );
+            for (ch, v) in data.szInfoTitle[..63].iter_mut().zip(title.encode_utf16()) {
+                *ch = v;
+            }
+            for (ch, v) in data.szInfo[..255].iter_mut().zip(body.encode_utf16()) {
+                *ch = v;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+        }
+    }
+
     pub fn new(lang: Lang, cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let (dim, rgba) = build_r_icon_rgba(32);
         let icon = Icon::from_rgba(rgba, dim, dim).ok()?;

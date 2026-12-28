@@ -225,6 +225,8 @@ pub struct Settings {
     pub language: Lang,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    pub auto_update_check: bool,
+    pub last_update_alert: String,
     #[serde(default)]
     pub show_floating_lyrics: bool,
     #[serde(default = "default_lyric_size")]
@@ -253,6 +255,8 @@ impl Default for Settings {
             play_mode: PlayMode::ListLoop,
             language: Lang::Zh,
             close_to_tray: true,
+            auto_update_check: true,
+            last_update_alert: String::new(),
             show_floating_lyrics: false,
             floating_lyrics_size: 24.0,
             floating_lyrics_locked: false,
@@ -281,6 +285,8 @@ pub struct SavedData {
 fn legacy_settings() {
     let mut data = serde_json::to_value(Settings::default()).unwrap();
     for field in [
+        "auto_update_check",
+        "last_update_alert",
         "eq",
         "cache_gb",
         "download_dir",
@@ -295,6 +301,7 @@ fn legacy_settings() {
     data["floating_lyrics_size"] = serde_json::json!(22.);
     let old: Settings = serde_json::from_value(data).unwrap();
     assert_eq!(old.floating_lyrics_size, 22.);
+    assert!(old.auto_update_check && old.last_update_alert.is_empty());
     assert_eq!(old.cache_gb, 0);
     assert_eq!(old.download_quality, Quality::Q320k);
     assert!(old.download_dir.is_none());
