@@ -19,6 +19,7 @@ pub enum SystemAction {
 
 pub struct TrayController {
     _tray: TrayIcon,
+    menu_rx: std::sync::mpsc::Receiver<MenuEvent>,
     id_show: String,
     id_play: String,
     id_prev: String,
@@ -34,7 +35,7 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn new(lang: Lang) -> Option<Self> {
+    pub fn new(lang: Lang, cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let (dim, rgba) = build_r_icon_rgba(32);
         let icon = Icon::from_rgba(rgba, dim, dim).ok()?;
         let item_show = MenuItem::new(t(lang, "显示主窗口", "Show Window"), true, None);
@@ -63,7 +64,47 @@ impl TrayController {
             .build()
             .ok()?;
 
+        let (tx, menu_rx) = std::sync::mpsc::channel();
+        let quit = item_quit.id().clone();
+        let ctx = cc.egui_ctx.clone();
+        #[cfg(windows)]
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|w| match w.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                _ => None,
+            })
+        };
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let exiting = ev.id == quit;
+            if tx.send(ev).is_err() {
+                return;
+            }
+            // Hidden windows may not get a scheduled redraw. Queue the action first
+            // so WM_CLOSE cannot be mistaken for a click on the title bar.
+            #[cfg(windows)]
+            if let Some(hwnd) = hwnd {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn PostMessageW(
+                        hwnd: *mut std::ffi::c_void,
+                        msg: u32,
+                        w: usize,
+                        l: isize,
+                    ) -> i32;
+                }
+                unsafe {
+                    let hwnd = hwnd as *mut std::ffi::c_void;
+                    if exiting {
+                        PostMessageW(hwnd, 0x0010, 0, 0);
+                    } // WM_CLOSE
+                    PostMessageW(hwnd, 0x000F, 0, 0); // WM_PAINT
+                }
+            }
+            ctx.request_repaint();
+        }));
         Some(Self {
+            menu_rx,
             _tray: tray,
             id_show: item_show.id().0.clone(),
             id_play: item_play.id().0.clone(),
@@ -94,7 +135,7 @@ impl TrayController {
 
     pub fn poll(&self) -> Vec<SystemAction> {
         let mut out = Vec::new();
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+        while let Ok(ev) = self.menu_rx.try_recv() {
             let id = ev.id.0.as_str();
             if id == self.id_show {
                 out.push(SystemAction::ShowWindow);

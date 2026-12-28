@@ -206,7 +206,7 @@ impl MusicApp {
         *audio.eq.lock().unwrap() = saved.settings.eq;
         let (smtc_tx, smtc_rx) = channel();
         let (bg_tx, bg_rx) = channel();
-        let tray = TrayController::new(lang);
+        let tray = TrayController::new(lang, cc);
         let hotkeys = HotkeyController::new(saved.settings.global_hotkeys);
         let mut lazy_fonts = LazyFonts::new();
         lazy_fonts.init_base(&cc.egui_ctx);
@@ -1011,6 +1011,11 @@ impl MusicApp {
             actions.extend(tray.poll());
         }
         actions.extend(self.hotkeys.poll());
+        if actions.contains(&SystemAction::Quit) {
+            self.persist();
+            self.handle_system_action(SystemAction::Quit, ctx);
+            return;
+        }
         for act in actions {
             self.handle_system_action(act, ctx);
         }
@@ -2921,7 +2926,14 @@ impl eframe::App for MusicApp {
             self.smtc = Some(SmtcController::new(frame, self.smtc_tx.clone()));
         }
 
+        self.poll_tray_and_hotkeys(ctx);
+        if self.force_quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested())
+            && self.tray.is_some()
             && self.saved.settings.close_to_tray
             && !self.force_quit
         {
@@ -2936,7 +2948,6 @@ impl eframe::App for MusicApp {
         }
         self.poll_qr(ctx);
         self.poll_smtc(ctx);
-        self.poll_tray_and_hotkeys(ctx);
 
         let snap = self.audio.snapshot();
         if snap.finished {
