@@ -139,6 +139,9 @@ pub struct MusicApp {
     importing_playlist: bool,
     import_progress: Option<(usize, usize)>,
     selected_playlist: Option<String>,
+    favorite_tab: usize,
+    favorite_selection: Option<String>,
+    confirm_uncollect: bool,
 
     // QR login & account playlists
     qr_open: bool,
@@ -251,6 +254,9 @@ impl MusicApp {
             importing_playlist: false,
             import_progress: None,
             selected_playlist,
+            favorite_tab: 0,
+            favorite_selection: None,
+            confirm_uncollect: false,
             qr_open: false,
             qr_unikey: None,
             qr_tex: None,
@@ -1700,7 +1706,12 @@ impl MusicApp {
 
         if let Some(pl) = sel_pl {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&pl.name).size(16.0).strong().color(pal.text));
+                ui.add_sized(
+                    [(ui.available_width() - 385.).max(90.), 26.],
+                    egui::Label::new(RichText::new(&pl.name).size(15.0).strong().color(pal.text))
+                        .truncate(),
+                )
+                .on_hover_text(&pl.name);
                 ui.label(
                     RichText::new(match lang {
                         Lang::Zh => format!("{} 首", pl.songs.len()),
@@ -1712,6 +1723,32 @@ impl MusicApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if pill_button(ui, pal, t(lang, "删除", "Delete"), false).clicked() {
                         delete_id = Some(pl.id.clone());
+                    }
+                    let saved = self.saved.favorite_playlists.iter().any(|p| p.id == pl.id);
+                    if pill_button(
+                        ui,
+                        pal,
+                        if saved {
+                            t(lang, "查看收藏", "View saved")
+                        } else {
+                            t(lang, "收藏歌单", "Save playlist")
+                        },
+                        false,
+                    )
+                    .on_hover_text(t(
+                        lang,
+                        "单独保存到我的收藏，保留原歌单",
+                        "Save a separate copy in Favorites",
+                    ))
+                    .clicked()
+                    {
+                        if self.saved.collect_playlist(&pl) {
+                            self.persist();
+                        }
+                        self.favorite_tab = 1;
+                        self.favorite_selection = Some(pl.id.clone());
+                        self.confirm_uncollect = false;
+                        self.nav = NavTab::Favorites;
                     }
                     if pill_button(ui, pal, t(lang, "播放全部", "Play All"), true).clicked()
                         && !pl.songs.is_empty()
@@ -1731,6 +1768,120 @@ impl MusicApp {
         }
     }
 
+    fn render_favorites(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Pal,
+        playing: bool,
+        ctx: &egui::Context,
+    ) {
+        let lang = self.lang();
+        let singles = format!(
+            "{}  {}",
+            t(lang, "收藏单曲", "Tracks"),
+            self.saved.favorites.len()
+        );
+        let groups = format!(
+            "{}  {}",
+            t(lang, "收藏歌单", "Playlists"),
+            self.saved.favorite_playlists.len()
+        );
+        let before = self.favorite_tab;
+        segments(ui, pal, &mut self.favorite_tab, &[&singles, &groups], 118.);
+        if self.favorite_tab != before {
+            self.confirm_uncollect = false;
+        }
+        ui.add_space(12.);
+        if self.favorite_tab == 0 {
+            let list = self.saved.favorites.clone();
+            self.render_song_table(ui, &list, true, pal, playing, ctx);
+            return;
+        }
+        if self.saved.favorite_playlists.is_empty() {
+            ui.label(
+                RichText::new(t(
+                    lang,
+                    "在「我的歌单」中点击「收藏歌单」，即可在这里单独保存整张歌单。",
+                    "Save a playlist from Playlists to keep a separate copy here.",
+                ))
+                .color(pal.dim),
+            );
+            if pill_button(ui, pal, t(lang, "我的歌单", "Playlists"), true).clicked() {
+                self.nav = NavTab::Playlists;
+            }
+            return;
+        }
+        let idx = self
+            .saved
+            .favorite_playlists
+            .iter()
+            .position(|p| Some(&p.id) == self.favorite_selection.as_ref())
+            .unwrap_or(0);
+        let mut selected = idx;
+        island_card(pal, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("saved_playlists")
+                    .width((ui.available_width() - 245.).max(140.))
+                    .truncate()
+                    .selected_text(&self.saved.favorite_playlists[idx].name)
+                    .show_ui(ui, |ui| {
+                        for (i, p) in self.saved.favorite_playlists.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut selected,
+                                i,
+                                format!("{}  ·  {}", p.name, p.songs.len()),
+                            );
+                        }
+                    });
+                if selected != idx {
+                    self.confirm_uncollect = false;
+                }
+                let pl = self.saved.favorite_playlists[selected].clone();
+                self.favorite_selection = Some(pl.id.clone());
+                ui.label(
+                    RichText::new(format!("{} {}", pl.songs.len(), t(lang, "首", "tracks")))
+                        .color(pal.dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_button(ui, pal, t(lang, "移除", "Remove"), false).clicked() {
+                        self.confirm_uncollect = true;
+                    }
+                    if pill_button(ui, pal, t(lang, "播放全部", "Play all"), true).clicked()
+                        && !pl.songs.is_empty()
+                    {
+                        self.play_from_list(&pl.songs, 0, ctx);
+                    }
+                });
+            });
+        });
+        if self.confirm_uncollect {
+            let mut remove = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(
+                    lang,
+                    "仅移除此收藏副本，保留原歌单与收藏单曲。",
+                    "Only the saved copy will be removed.",
+                ));
+                if pill_button(ui, pal, t(lang, "取消", "Cancel"), false).clicked() {
+                    self.confirm_uncollect = false;
+                }
+                remove = pill_button(ui, pal, t(lang, "确认移除", "Remove copy"), true).clicked();
+            });
+            if remove {
+                self.saved.favorite_playlists.remove(selected);
+                self.confirm_uncollect = false;
+                self.favorite_selection = None;
+                self.persist();
+                return;
+            }
+        }
+        ui.add_space(8.);
+        let songs = self.saved.favorite_playlists[selected].songs.clone();
+        ui.push_id(("saved", selected), |ui| {
+            self.render_song_table(ui, &songs, false, pal, playing, ctx)
+        });
+    }
     fn render_lyrics(&mut self, ui: &mut egui::Ui, snap: &crate::player::AudioSnapshot, pal: Pal) {
         let lang = self.lang();
         let Some(song) = self.current_song.clone() else {
@@ -1878,7 +2029,12 @@ impl MusicApp {
         known.extend(self.saved.history.iter().cloned());
         known.extend(self.saved.favorites.iter().cloned());
         known.extend(self.queue.iter().cloned());
-        for pl in &self.saved.playlists {
+        for pl in self
+            .saved
+            .playlists
+            .iter()
+            .chain(&self.saved.favorite_playlists)
+        {
             known.extend(pl.songs.iter().cloned());
         }
         let cached = storage::list_cached_songs(&known);
@@ -3146,8 +3302,7 @@ impl eframe::App for MusicApp {
                                 self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
                             }
                             NavTab::Favorites => {
-                                let list = self.saved.favorites.clone();
-                                self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
+                                self.render_favorites(ui, pal, snap.is_playing, ctx);
                             }
                             NavTab::History => {
                                 let list = self.saved.history.clone();

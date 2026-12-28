@@ -265,6 +265,8 @@ pub struct SavedData {
     #[serde(default)]
     pub playlists: Vec<Playlist>,
     #[serde(default)]
+    pub favorite_playlists: Vec<Playlist>,
+    #[serde(default)]
     pub account: Option<AccountState>,
 }
 
@@ -286,4 +288,28 @@ fn legacy_settings() {
     assert_eq!(old.floating_lyrics_size, 22.);
     assert_eq!(old.cache_gb, 0);
     assert!(!old.eq.enabled);
+}
+
+impl SavedData {
+    pub fn collect_playlist(&mut self, pl: &Playlist) -> bool {
+        if self.favorite_playlists.iter().any(|p| p.id == pl.id) {
+            return false;
+        }
+        self.favorite_playlists.insert(0, pl.clone());
+        true
+    }
+}
+#[test]
+fn collection_is_independent() {
+    let mut db:SavedData=serde_json::from_str(r#"{"favorites":[{"id":"one","title":"one","platform":"QQ","artist":"a","album":"","duration_secs":5}],"playlists":[{"id":"2","name":"test","songs":[]}]}"#).unwrap();
+    let mut first = db.playlists[0].clone();
+    first.songs = db.favorites.clone();
+    db.playlists[0] = first.clone();
+    assert!(db.collect_playlist(&first));
+    assert!(!db.collect_playlist(&first));
+    db.playlists.clear();
+    let mut db: SavedData = serde_json::from_str(&serde_json::to_string(&db).unwrap()).unwrap();
+    assert_eq!(db.favorite_playlists[0].songs.len(), 1);
+    db.favorite_playlists.clear();
+    assert_eq!(db.favorites.len(), 1);
 }
