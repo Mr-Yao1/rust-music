@@ -1,18 +1,18 @@
 {
   "android": {
-    "tag": "v0.5.1-beta.4",
-    "build": 50104,
-    "version": "0.5.1-beta.4",
+    "tag": "v0.5.4",
+    "build": 50400,
+    "version": "0.5.4",
     "assets": {
-      "arm64-v8a": "Rust-Music-Android-beta4-arm64-v8a.apk",
-      "armeabi-v7a": "Rust-Music-Android-beta4-armeabi-v7a.apk",
-      "x86_64": "Rust-Music-Android-beta4-x86_64.apk"
+      "arm64-v8a": "Rust-Music-Android-v0.5.4-arm64-v8a.apk",
+      "armeabi-v7a": "Rust-Music-Android-v0.5.4-armeabi-v7a.apk",
+      "x86_64": "Rust-Music-Android-v0.5.4-x86_64.apk"
     }
   },
   "apple": {
-    "tag": "v0.5.1-beta.4",
-    "build": 50104,
-    "version": "0.5.1",
+    "tag": "v0.5.4",
+    "build": 50400,
+    "version": "0.5.4",
     "assets": {
       "apple": "Rust-Music-Apple-Xcode.zip"
     }

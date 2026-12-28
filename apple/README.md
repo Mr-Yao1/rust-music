@@ -1,6 +1,8 @@
-# Rust Music · iPhone 和 Mac 本地测试
+# Rust Music · iPhone 和 Mac · v0.5.4（50400）
 
 这是本地 Xcode 源码工程，包含 Rust 核心和 SwiftUI 界面。工程目标为 iOS 16 及以上、macOS 13 及以上。Xcode 自身可能需要更新版 macOS。此包在 Windows 上做过 Rust 测试和工程静态检查，尚未在 Apple 设备上编译或签名。
+
+本版增加了跨平台歌曲版本匹配、临时故障重试、音频完整性检查和分音质缓存。升级时请保留原来的签名团队和 Bundle Identifier。
 
 ## 在 Mac 上准备
 

@@ -1,6 +1,6 @@
 [package]
 name = "rust-music-apple"
-version = "0.5.1-beta.4"
+version = "0.5.4"
 edition = "2021"
 license = "GPL-3.0-only"
 
