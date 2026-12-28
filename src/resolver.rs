@@ -69,7 +69,7 @@ fn request_xinghai(client: &Client, params: &[(&str, String)]) -> Option<Resolve
 
     for base in XINGHAI_HOSTS {
         for use_fresh_token in [false, true] {
-            let token = fetch_xinghai_token(client, base, use_fresh_token)?;
+            let Some(token) = fetch_xinghai_token(client, base, use_fresh_token) else { break };
             let url = format!("{base}?{query}");
             let Ok(resp) = client
                 .get(&url)
@@ -138,189 +138,13 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Option<ResolvedAudio> {
     None
 }
 
-fn match_score(target: &Song, cand: &Song) -> i32 {
-    let t1 = target.title.to_lowercase();
-    let t2 = cand.title.to_lowercase();
-    if !t2.contains(&t1) && !t1.contains(&t2) {
-        return -1;
-    }
-    let mut score = 0;
-    if t1 == t2 {
-        score += 50;
-    } else {
-        score += 20;
-    }
-    let a1 = target.artist.to_lowercase();
-    let a2 = cand.artist.to_lowercase();
-    if !a1.is_empty() && !a2.is_empty() {
-        let first_a1 = a1.split(',').next().unwrap_or("").trim();
-        if a2.contains(first_a1) || a1.contains(&a2) {
-            score += 35;
-        }
-    }
-    if target.duration_secs > 0 && cand.duration_secs > 0 {
-        let diff = target.duration_secs.abs_diff(cand.duration_secs);
-        if diff <= 3 {
-            score += 30;
-        } else if diff <= 10 {
-            score += 10;
-        } else if diff > 30 {
-            score -= 30;
-        }
-    }
-    score
-}
-
-fn find_cross_match(target: &Song, dest: Platform) -> Option<Song> {
-    let query = format!("{} {}", target.title, target.artist);
-    let list = match dest {
-        Platform::Kuwo => search_kuwo(&query, 6),
-        Platform::Netease => search_netease(&query, 6),
-        Platform::QQ => return None,
-    };
-    list.into_iter()
-        .map(|s| (match_score(target, &s), s))
-        .filter(|(sc, _)| *sc >= 40)
-        .max_by_key(|(sc, _)| *sc)
-        .map(|(_, s)| s)
-}
-
-pub(crate) fn resolve_url_for_song(client: &Client, song: &Song, quality: Quality) -> Option<ResolvedAudio> {
-    let q = quality.as_str().to_string();
-    match song.platform {
-        Platform::Kuwo => {
-            let params = [
-                ("source", "kw".to_string()),
-                ("name", song.title.clone()),
-                ("singer", song.artist.clone()),
-                ("songmid", song.id.clone()),
-                ("albumName", song.album.clone()),
-                ("quality", q),
-            ];
-            request_xinghai(client, &params)
-                .or_else(|| resolve_kuwo_anti(client, &song.id))
-                .or_else(|| {
-                    let wy = find_cross_match(song, Platform::Netease)?;
-                    let wy_params = [
-                        ("source", "netease".to_string()),
-                        ("songmid", wy.id),
-                        ("quality", quality.as_str().to_string()),
-                    ];
-                    request_xinghai(client, &wy_params).map(|mut r| {
-                        r.via = format!("{} (跨源 S3)", r.via);
-                        r
-                    })
-                })
-        }
-        Platform::Netease => {
-            let params = [
-                ("source", "netease".to_string()),
-                ("songmid", song.id.clone()),
-                ("quality", q),
-            ];
-            request_xinghai(client, &params).or_else(|| {
-                let kw = find_cross_match(song, Platform::Kuwo)?;
-                let kw_params = [
-                    ("source", "kw".to_string()),
-                    ("name", kw.title),
-                    ("singer", kw.artist),
-                    ("songmid", kw.id.clone()),
-                    ("albumName", kw.album),
-                    ("quality", quality.as_str().to_string()),
-                ];
-                request_xinghai(client, &kw_params)
-                    .or_else(|| resolve_kuwo_anti(client, &kw.id))
-                    .map(|mut r| {
-                        r.via = format!("{} (跨源 S1)", r.via);
-                        r
-                    })
-            })
-        }
-        Platform::QQ => {
-            // Cross-match QQ songs on Kuwo first (best catalog overlap, esp. Jay Chou), then NetEase
-            if let Some(kw) = find_cross_match(song, Platform::Kuwo) {
-                let kw_params = [
-                    ("source", "kw".to_string()),
-                    ("name", kw.title),
-                    ("singer", kw.artist),
-                    ("songmid", kw.id.clone()),
-                    ("albumName", kw.album),
-                    ("quality", q.clone()),
-                ];
-                if let Some(mut r) = request_xinghai(client, &kw_params)
-                    .or_else(|| resolve_kuwo_anti(client, &kw.id))
-                {
-                    r.via = format!("{} (跨源 S1)", r.via);
-                    return Some(r);
-                }
-            }
-            if let Some(wy) = find_cross_match(song, Platform::Netease) {
-                let wy_params = [
-                    ("source", "netease".to_string()),
-                    ("songmid", wy.id),
-                    ("quality", q),
-                ];
-                if let Some(mut r) = request_xinghai(client, &wy_params) {
-                    r.via = format!("{} (跨源 S3)", r.via);
-                    return Some(r);
-                }
-            }
-            None
-        }
-    }
-}
-
-/// Resolve and download (or reuse cached) audio file on disk.
-pub fn fetch_audio_file(song: &Song, quality: Quality) -> Result<(PathBuf, String), String> {
-    if let Some(cached) = storage::cached_audio_path(song) {
-        return Ok((cached, "本地缓存".to_string()));
-    }
-
-    let client = http_client(12);
-    let resolved = resolve_url_for_song(&client, song, quality)
-        .ok_or_else(|| "所有解析源均未找到可播放地址（可尝试切换音质或换一首）".to_string())?;
-
-    let dl_client = http_client(45);
-    let resp = dl_client
-        .get(&resolved.url)
-        .send()
-        .map_err(|e| format!("音频下载失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("音频链接返回异常状态: {}", resp.status()));
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let ext = if content_type.contains("flac") || resolved.format.eq_ignore_ascii_case("flac") {
-        "flac"
-    } else if content_type.contains("ogg") {
-        "ogg"
-    } else if content_type.contains("mp4") || content_type.contains("aac") {
-        "m4a"
-    } else if content_type.contains("wav") {
-        "wav"
-    } else {
-        "mp3"
-    };
-
-    let bytes = resp.bytes().map_err(|e| format!("读取音频流失败: {e}"))?;
-    if bytes.len() < 30_000 {
-        return Err("返回的音频过小（可能是失效链接或试听片段）".to_string());
-    }
-
-    let target = storage::target_audio_cache_path(song, ext);
-    let tmp = target.with_extension("part");
-    fs::write(&tmp, &bytes).map_err(|e| format!("写入缓存失败: {e}"))?;
-    let _ = fs::rename(&tmp, &target);
-
-    Ok((target, resolved.via))
-}
+#[path = "playback.rs"]
+mod playback;
+pub(crate) use playback::resolve_url_for_song;
+pub use playback::fetch_audio_file;
 
 pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
+    if song.platform == Platform::Local { return None; }
     let path = storage::cached_cover_path(song);
     if path.exists() {
         if let Ok(b) = fs::read(&path) {
@@ -346,6 +170,7 @@ pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
 pub fn fetch_lyrics(song: &Song) -> Vec<LyricLine> {
     let client = http_client(8);
     match song.platform {
+        Platform::Local => Vec::new(),
         Platform::Kuwo => fetch_kuwo_lyrics(&client, &song.id),
         Platform::QQ => fetch_qq_lyrics(&client, &song.id),
         Platform::Netease => fetch_netease_lyrics(&client, &song.id),

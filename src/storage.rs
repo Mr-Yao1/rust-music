@@ -75,29 +75,6 @@ pub fn save_state(data: &SavedData) {
     }
 }
 
-pub fn cached_audio_path(song: &Song) -> Option<PathBuf> {
-    let stem = song.cache_stem();
-    for ext in ["flac", "mp3", "m4a", "ogg", "wav"] {
-        let p = cache_dir().join(format!("{stem}.{ext}"));
-        if p.exists() && fs::metadata(&p).map(|m| m.len() > 20_000).unwrap_or(false) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-pub fn target_audio_cache_path(song: &Song, ext: &str) -> PathBuf {
-    ensure_dirs();
-    let clean_ext = match ext.to_ascii_lowercase().as_str() {
-        "flac" => "flac",
-        "m4a" | "aac" => "m4a",
-        "ogg" => "ogg",
-        "wav" => "wav",
-        _ => "mp3",
-    };
-    cache_dir().join(format!("{}.{}", song.cache_stem(), clean_ext))
-}
-
 pub fn cached_cover_path(song: &Song) -> PathBuf {
     ensure_dirs();
     cover_cache_dir().join(format!("{}.img", song.cache_stem()))
@@ -112,15 +89,23 @@ pub fn list_cached_songs(known: &[Song]) -> Vec<(Song, u64, PathBuf)> {
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() || meta.len() < 20_000 {
+        if !meta.is_file() || path.extension().is_some_and(|e| e == "part") || meta.len() < 20_000 {
             continue;
         }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if let Some(song) = known.iter().find(|s| s.cache_stem() == stem) {
-            out.push((song.clone(), meta.len(), path));
+        if let Some(song) = known.iter().find(|s| {
+            s.platform != crate::model::Platform::Local
+                && s.cache_stem() == stem.split('~').next().unwrap_or(stem)
+        }) {
+            if !out
+                .iter()
+                .any(|(item, _, _): &(Song, u64, PathBuf)| item.unique_key() == song.unique_key())
+            {
+                out.push((song.clone(), meta.len(), path));
+            }
         }
     }
     out
@@ -195,7 +180,7 @@ fn trim_cache(dirs: [PathBuf; 2], limit: u64, keep: Option<&str>) -> u64 {
             let Some(stem) = p.file_stem().and_then(|v| v.to_str()) else {
                 continue;
             };
-            if Some(stem) == keep
+            if stem.split('~').next() == keep
                 || !["KW_", "QQ_", "WY_"]
                     .iter()
                     .any(|prefix| stem.starts_with(prefix))

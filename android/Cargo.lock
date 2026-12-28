@@ -765,6 +765,7 @@ version = "0.5.1-beta.4"
 dependencies = [
  "jni",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "shine-rs",

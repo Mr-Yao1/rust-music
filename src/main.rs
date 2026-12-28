@@ -6,6 +6,7 @@ mod downloads;
 mod eq;
 mod i18n;
 mod installer;
+mod local;
 mod lyrics_win;
 mod model;
 mod player;
@@ -79,6 +80,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let Some((lock, files)) = local::launch() else {
+        return Ok(());
+    };
     let (icon_dim, icon_rgba) = tray_hotkey::build_r_icon_rgba(256);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -98,8 +102,15 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "Rust Music",
         options,
-        Box::new(|cc| Ok(Box::new(ui::MusicApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = ui::MusicApp::new(cc);
+            if !files.is_empty() {
+                app.open_files(Some(files), &cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+        }),
     );
+    drop(lock);
     installer::restart();
     result
 }

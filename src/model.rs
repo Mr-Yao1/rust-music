@@ -10,6 +10,7 @@ pub enum Lang {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Platform {
+    Local,
     Kuwo,
     QQ,
     Netease,
@@ -18,6 +19,7 @@ pub enum Platform {
 impl Platform {
     pub fn short(&self) -> &'static str {
         match self {
+            Platform::Local => "本地",
             Platform::Kuwo => "S1",
             Platform::QQ => "S2",
             Platform::Netease => "S3",
@@ -26,6 +28,7 @@ impl Platform {
 
     pub fn cache_prefix(&self) -> &'static str {
         match self {
+            Platform::Local => "LC",
             Platform::Kuwo => "KW",
             Platform::QQ => "QQ",
             Platform::Netease => "WY",

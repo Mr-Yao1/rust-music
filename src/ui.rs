@@ -36,6 +36,7 @@ enum NavTab {
 }
 
 enum BgMsg {
+    Local(u64, Vec<Song>),
     Folder(Result<Option<PathBuf>, ()>),
     DownloadProgress(String),
     DownloadDone(String, String, Result<PathBuf, String>),
@@ -177,6 +178,8 @@ pub struct MusicApp {
     download_tx: Sender<(Song, Quality, PathBuf, Lang)>,
     download_notice: Option<(String, Option<PathBuf>)>,
     picking: bool,
+    open_seq: u64,
+    inbox_check: Instant,
     error_msg: Option<String>,
 
     seeking_pos: Option<f64>,
@@ -316,6 +319,8 @@ impl MusicApp {
             download_tx,
             download_notice: None,
             picking: false,
+            open_seq: 0,
+            inbox_check: Instant::now(),
             error_msg: None,
             seeking_pos: None,
             last_smtc_state: (false, false, String::new()),
@@ -498,6 +503,24 @@ impl MusicApp {
             let results = search::search_all(&q, filter, 15);
             let _ = tx.send(BgMsg::SearchDone(seq, results));
             ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_files(&mut self, paths: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+        self.open_seq += 1;
+        let seq = self.open_seq;
+        let tx = self.bg_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let paths = match paths {
+                Some(p) => p,
+                None => match crate::local::pick() {
+                    Ok(p) if p.is_empty() => return,
+                    other => other.unwrap_or_default(),
+                },
+            };
+            let _ = tx.send(BgMsg::Local(seq, crate::local::tracks(paths)));
+            ctx.request_repaint();
         });
     }
 
@@ -705,6 +728,25 @@ impl MusicApp {
         let lang = self.lang();
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::Local(seq, list) => {
+                    if seq != self.open_seq {
+                        continue;
+                    }
+                    self.show_main_window(ctx);
+                    if list.is_empty() {
+                        self.error_msg = Some(
+                            t(
+                                lang,
+                                "文件无法读取或音频格式不支持",
+                                "Cannot read this audio file",
+                            )
+                            .into(),
+                        );
+                    } else {
+                        self.nav = NavTab::Queue;
+                        self.play_from_list(&list, 0, ctx);
+                    }
+                }
                 BgMsg::Folder(folder) => {
                     self.picking = false;
                     match folder {
@@ -1455,36 +1497,38 @@ impl MusicApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        let active = self.downloads.contains(&song.unique_key());
-                        let caption = if active {
-                            t(lang, "已加入下载队列", "Already queued").to_owned()
-                        } else {
-                            format!(
-                                "{}    ·    {}",
-                                t(lang, "下载歌曲", "Download"),
-                                self.saved.settings.download_quality.label(lang)
-                            )
-                        };
-                        if ui
-                            .add_enabled(!active, egui::Button::new(caption))
-                            .clicked()
-                        {
-                            save_idx = Some(i);
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(t(lang, "打开下载目录", "Open download folder"))
-                            .clicked()
-                        {
-                            if !crate::downloads::open(&crate::downloads::location(
-                                &self.saved.settings.download_dir,
-                            )) {
-                                self.download_notice = Some((
-                                    t(lang, "无法打开下载目录", "Cannot open folder").into(),
-                                    None,
-                                ));
+                        if song.platform != Platform::Local {
+                            let active = self.downloads.contains(&song.unique_key());
+                            let caption = if active {
+                                t(lang, "已加入下载队列", "Already queued").to_owned()
+                            } else {
+                                format!(
+                                    "{}    ·    {}",
+                                    t(lang, "下载歌曲", "Download"),
+                                    self.saved.settings.download_quality.label(lang)
+                                )
+                            };
+                            if ui
+                                .add_enabled(!active, egui::Button::new(caption))
+                                .clicked()
+                            {
+                                save_idx = Some(i);
+                                ui.close_menu();
                             }
-                            ui.close_menu();
+                            if ui
+                                .button(t(lang, "打开下载目录", "Open download folder"))
+                                .clicked()
+                            {
+                                if !crate::downloads::open(&crate::downloads::location(
+                                    &self.saved.settings.download_dir,
+                                )) {
+                                    self.download_notice = Some((
+                                        t(lang, "无法打开下载目录", "Cannot open folder").into(),
+                                        None,
+                                    ));
+                                }
+                                ui.close_menu();
+                            }
                         }
                         if allow_remove && self.nav != NavTab::Favorites {
                             ui.separator();
@@ -3155,6 +3199,29 @@ impl eframe::App for MusicApp {
             self.smtc = Some(SmtcController::new(frame, self.smtc_tx.clone()));
         }
 
+        if self.inbox_check.elapsed() >= Duration::from_millis(240) {
+            self.inbox_check = Instant::now();
+            if let Some(paths) = crate::local::pending() {
+                if paths.is_empty() {
+                    self.show_main_window(ctx)
+                } else {
+                    self.open_files(Some(paths), ctx)
+                }
+            }
+        }
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if !dropped.is_empty() {
+            self.open_files(Some(dropped), ctx)
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
+            self.open_files(None, ctx)
+        }
         self.poll_tray_and_hotkeys(ctx);
         if self.force_quit {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -3578,6 +3645,28 @@ impl eframe::App for MusicApp {
                                 self.render_playlists(ui, pal, snap.is_playing, ctx);
                             }
                             NavTab::Queue => {
+                                ui.horizontal(|ui| {
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        t(lang, "打开本地音乐", "Open audio files"),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_files(None, ctx)
+                                    }
+                                    ui.label(
+                                        RichText::new(t(
+                                            lang,
+                                            "Ctrl + O   或将音乐文件拖到窗口",
+                                            "Ctrl + O   or drop files here",
+                                        ))
+                                        .size(12.)
+                                        .color(pal.dim),
+                                    );
+                                });
+                                ui.add_space(8.);
                                 let list = self.queue.clone();
                                 self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
                             }
@@ -4141,6 +4230,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 fn badge(ui: &mut egui::Ui, p: Platform) {
     let col = match p {
         Platform::Kuwo => Color32::from_rgb(230, 145, 30),
+        Platform::Local => Color32::from_rgb(92, 119, 200),
         Platform::QQ => Color32::from_rgb(38, 178, 106),
         Platform::Netease => Color32::from_rgb(224, 65, 65),
     };

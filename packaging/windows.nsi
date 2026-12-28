@@ -179,6 +179,22 @@ Section "Rust Music"
   IfErrors 0 +2
   MessageBox MB_ICONEXCLAMATION "未能导入旧数据。原文件仍在，可退出播放器后重新安装导入。" /SD IDOK
  ${EndIf}
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe" "FriendlyAppName" "Rust Music"
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\shell\open\command" "" '$\"$INSTDIR\rust-music.exe$\" $\"%1$\"'
+ WriteRegStr HKCU "Software\Classes\RustMusic.Audio" "" "Rust Music 音频"
+ WriteRegStr HKCU "Software\Classes\RustMusic.Audio\DefaultIcon" "" '"$INSTDIR\rust-music.exe",0'
+ WriteRegStr HKCU "Software\Classes\RustMusic.Audio\shell\open\command" "" '$\"$INSTDIR\rust-music.exe$\" $\"%1$\"'
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\SupportedTypes" ".mp3" ""
+ WriteRegStr HKCU "Software\Classes\.mp3\OpenWithProgids" "RustMusic.Audio" ""
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\SupportedTypes" ".flac" ""
+ WriteRegStr HKCU "Software\Classes\.flac\OpenWithProgids" "RustMusic.Audio" ""
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\SupportedTypes" ".ogg" ""
+ WriteRegStr HKCU "Software\Classes\.ogg\OpenWithProgids" "RustMusic.Audio" ""
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\SupportedTypes" ".wav" ""
+ WriteRegStr HKCU "Software\Classes\.wav\OpenWithProgids" "RustMusic.Audio" ""
+ WriteRegStr HKCU "Software\Classes\Applications\rust-music.exe\SupportedTypes" ".m4a" ""
+ WriteRegStr HKCU "Software\Classes\.m4a\OpenWithProgids" "RustMusic.Audio" ""
+ System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
  WriteUninstaller "$INSTDIR\Uninstall-RustMusic.exe"
  WriteRegStr HKCU "${UNKEY}" "DisplayName" "Rust Music"
  WriteRegStr HKCU "${UNKEY}" "Publisher" "Mr-Yao1"
@@ -203,6 +219,14 @@ Section "Uninstall"
  SetShellVarContext current
  ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
  ${If} $0 == "$INSTDIR"
+  DeleteRegKey HKCU "Software\Classes\Applications\rust-music.exe"
+  DeleteRegKey HKCU "Software\Classes\RustMusic.Audio"
+  DeleteRegValue HKCU "Software\Classes\.mp3\OpenWithProgids" "RustMusic.Audio"
+  DeleteRegValue HKCU "Software\Classes\.flac\OpenWithProgids" "RustMusic.Audio"
+  DeleteRegValue HKCU "Software\Classes\.ogg\OpenWithProgids" "RustMusic.Audio"
+  DeleteRegValue HKCU "Software\Classes\.wav\OpenWithProgids" "RustMusic.Audio"
+  DeleteRegValue HKCU "Software\Classes\.m4a\OpenWithProgids" "RustMusic.Audio"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   DeleteRegKey HKCU "${UNKEY}"
  ${EndIf}
  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rust Music"

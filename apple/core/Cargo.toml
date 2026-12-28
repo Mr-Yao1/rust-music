@@ -9,6 +9,7 @@ name = "rustmusic"
 crate-type = ["staticlib","rlib"]
 
 [dependencies]
+ring = "0.17"
 shine-rs = "=0.1.6"
 symphonia = { version = "0.5.5", features = ["all"] }
 serde = { version = "1", features = ["derive"] }

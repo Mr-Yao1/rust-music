@@ -16,29 +16,6 @@ pub fn ensure_dirs() {
     let _ = fs::create_dir_all(cache_dir());
     let _ = fs::create_dir_all(cover_cache_dir());
 }
-pub fn cached_audio_path(song: &Song) -> Option<PathBuf> {
-    let stem = song.cache_stem();
-    for ext in ["flac", "mp3", "m4a", "ogg", "wav"] {
-        let p = cache_dir().join(format!("{stem}.{ext}"));
-        if p.exists() && fs::metadata(&p).map(|m| m.len() > 20_000).unwrap_or(false) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-pub fn target_audio_cache_path(song: &Song, ext: &str) -> PathBuf {
-    ensure_dirs();
-    let clean_ext = match ext.to_ascii_lowercase().as_str() {
-        "flac" => "flac",
-        "m4a" | "aac" => "m4a",
-        "ogg" => "ogg",
-        "wav" => "wav",
-        _ => "mp3",
-    };
-    cache_dir().join(format!("{}.{}", song.cache_stem(), clean_ext))
-}
-
 pub fn cached_cover_path(song: &Song) -> PathBuf {
     ensure_dirs();
     cover_cache_dir().join(format!("{}.img", song.cache_stem()))
@@ -113,7 +90,7 @@ fn trim_cache(dirs: [PathBuf; 2], limit: u64, keep: Option<&str>) -> u64 {
             let Some(stem) = p.file_stem().and_then(|v| v.to_str()) else {
                 continue;
             };
-            if Some(stem) == keep
+            if stem.split('~').next() == keep
                 || !["KW_", "QQ_", "WY_"]
                     .iter()
                     .any(|prefix| stem.starts_with(prefix))
