@@ -15,6 +15,9 @@ struct RustMusic: App {
         }
         #if os(macOS)
         .commands {
+            CommandGroup(after:.appInfo) {
+                Button(p.checking ? "正在检查更新…" : "检查更新…") {p.checkUpdate()}.disabled(p.checking)
+            }
             CommandGroup(replacing:.newItem) {}
             CommandMenu("播放") {
                 Button("播放或暂停") {p.toggle()}.keyboardShortcut("p",modifiers:[.command])
@@ -33,6 +36,7 @@ extension View {
 }
 struct Home: View {
     @ObservedObject var p:Player
+    @Environment(\.openURL) private var openURL
     @State private var page = 0
     @State private var picker = false
     @State private var folder = false
@@ -113,6 +117,19 @@ struct Home: View {
         .background(LinearGradient(colors:[Color.indigo.opacity(0.15),Color.gray.opacity(0.09),Color.blue.opacity(0.13)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
         .onChange(of:p.searching){ active in if !active {page = 1} }
         .sheet(isPresented:$showPlayer){NowPlaying(p:p)}
+        .alert("检查更新",isPresented:$p.showUpdate) {
+            if let url = p.projectURL {
+                #if os(macOS)
+                Button("下载新版工程"){openURL(url)}
+                #else
+                Button("查看安装说明"){
+                    if let guide = URL(string:"https://github.com/Mr-Yao1/rust-music/blob/main/apple/README.md"){openURL(guide)}
+                }
+                Button("下载新版工程"){openURL(url)}
+                #endif
+            }
+            Button("关闭",role:.cancel){}
+        } message: { Text(p.updateNotice) }
         .alert("导入在线歌单",isPresented:$importer) {
             TextField("歌单链接或 ID",text:$share)
             Button("取消",role:.cancel){}
@@ -268,6 +285,15 @@ struct SettingsPanel:View {
             HStack {Text("下载目录");Spacer();Text(p.directory).lineLimit(1).foregroundStyle(.secondary);Button("更改",action:folder)}.panel()
             Button("恢复默认目录"){UserDefaults.standard.removeObject(forKey:"downloadBookmark");p.directory = Core.standardFolder.lastPathComponent}
         }
+        Text("关于 Rust Music").font(.headline).padding(.top)
+        HStack {
+            VStack(alignment:.leading,spacing:4) {
+                Text(p.versionText).font(.subheadline)
+                Text(p.checking ? "正在连接 GitHub…" : "检查 Apple 工程更新").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("检查更新"){p.checkUpdate()}.disabled(p.checking).buttonStyle(.borderedProminent)
+        }.panel()
         Text("本地缓存").font(.headline).padding(.top)
         choice("最大缓存","limit",["不限"] + (1...100).map { "\($0) GB" })
         Button("清理播放缓存"){_ = Core.call("clear");p.message = "缓存已清理"}.buttonStyle(.bordered)

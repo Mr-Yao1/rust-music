@@ -5,6 +5,7 @@ mod playlist;
 mod resolver;
 mod search;
 mod storage;
+mod updates;
 
 use model::{Platform, Playlist, Quality, SearchFilter, Song};
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,7 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     if ROOT.get().is_none() {
         return Err("尚未初始化".into());
     }
+    if op == "check_update" { return updates::check(key,idx as u64); }
     let db = LIBRARY.get_or_init(|| Mutex::new(Library::load()));
     let lock = || db.lock().unwrap_or_else(|e| e.into_inner());
     match op {

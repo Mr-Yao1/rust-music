@@ -10,14 +10,20 @@ Rust Music 是一款以 Rust 为核心的音乐播放器。可以搜索和播放
 
 | 系统 OS | 下载 Download | 版本与说明 |
 | :--- | :--- | :--- |
-| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-Android-beta3-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-Android-beta3-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-Android-beta3-x86_64.apk) | 0.5.1 Beta 3 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
+| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.1-beta.4/Rust-Music-Android-beta4-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.1-beta.4/Rust-Music-Android-beta4-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.1-beta.4/Rust-Music-Android-beta4-x86_64.apk) | 0.5.1 Beta 4 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
 | Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-v0.5.3-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-v0.5.3-windows-x64.zip) | v0.5.3 · 首次安装选 Setup，免安装选 Portable。 |
-| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-Apple-Xcode.zip) | macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.5.3/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
-| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.3/Rust-Music-Apple-Xcode.zip) | iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.5.3/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
+| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.1-beta.4/Rust-Music-Apple-Xcode.zip) | 构建 50104 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.5.1-beta.4/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
+| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.1-beta.4/Rust-Music-Apple-Xcode.zip) | 构建 50104 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.5.1-beta.4/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
 
-[所有版本与文件校验值](https://github.com/Mr-Yao1/rust-music/releases) · [Android 源码](android/) · [Apple 工程](apple/)
+[查看 Beta 4 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.5.1-beta.4) · [所有版本与文件校验值](https://github.com/Mr-Yao1/rust-music/releases) · [Android 源码](android/) · [Apple 工程](apple/)
 
 macOS 和 iOS 使用同一份 Xcode 工程。当前仅提供源码，尚未在 Apple 设备上编译验证，暂无 DMG 或已签名 IPA。
+
+## 检查更新
+
+- **Android**　从 Beta 4 起，进入「设置 → 关于 Rust Music → 检查更新」。发现新版时可下载当前架构的 APK，由系统提示安装。旧版及本地早期 Beta 4 用户请先从上表下载并覆盖安装一次。
+- **macOS 与 iOS**　在「设置 → 关于 Rust Music」查看构建号并检查更新。Mac 也可从应用菜单打开。更新内容为 Xcode 工程，需在 Mac 上重新构建。iPhone 还需要使用原有的账户与标识符签名。
+- **Windows**　进入「设置 → 常规 → 检查更新」。Windows 跟随正式版，Android 和 Apple 分别按 [更新清单](updates.json) 中的构建号检查，不受 Windows 版本号影响。
 
 ## Android
 

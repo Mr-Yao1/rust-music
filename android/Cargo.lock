@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "rust-music-android"
-version = "0.5.1-beta.3"
+version = "0.5.1-beta.4"
 dependencies = [
  "jni",
  "reqwest",

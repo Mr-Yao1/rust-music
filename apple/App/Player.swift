@@ -3,6 +3,38 @@ import AVFoundation
 import MediaPlayer
 
 final class Player: ObservableObject {
+    @Published var checking = false
+    @Published var updateNotice = ""
+    @Published var showUpdate = false
+    @Published var projectURL: URL?
+    var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = info?["CFBundleVersion"] as? String ?? "—"
+        return "版本 \(version) · 构建 \(build)"
+    }
+    func checkUpdate() {
+        guard !checking else { return }
+        checking = true
+        projectURL = nil
+        let build = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+        DispatchQueue.global(qos:.userInitiated).async {
+            let reply = Core.call("check_update",["key":"apple","i":build])
+            DispatchQueue.main.async {
+                self.checking = false
+                self.updateNotice = reply.str("error").isEmpty ? reply.str("message") : reply.str("error")
+                if reply.flag("available"), let url = URL(string:reply.str("url")) {
+                    self.projectURL = url
+                    #if os(macOS)
+                    self.updateNotice += "\n下载新版 Xcode 工程后，请在 Mac 上重新构建应用。"
+                    #else
+                    self.updateNotice += "\n新版需在 Mac 上用 Xcode 构建和签名后安装到 iPhone。"
+                    #endif
+                }
+                self.showUpdate = true
+            }
+        }
+    }
     @Published var state = Core.start()
     @Published var list = "local"
     @Published var name = "本地音乐"

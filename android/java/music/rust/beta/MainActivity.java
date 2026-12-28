@@ -71,7 +71,7 @@ public class MainActivity extends Activity {
   put(l,label("  "+t,23,ink,true),0,52,1);gap(8);
  }
  public void onCreate(Bundle b){
-  super.onCreate(b);Core.init(this);
+  super.onCreate(b);Core.init(this);readVersion();
   if(b!=null){try{pending=new JSONObject(b.getString("pending",""));}catch(JSONException ignored){}tab=b.getInt("tab");full=b.getBoolean("full");key=b.getString("key","");name=b.getString("name","");query=b.getString("query","");}
   render();
   if(Build.VERSION.SDK_INT>=33&&!getPreferences(0).getBoolean("asked",false)){
@@ -179,6 +179,50 @@ public class MainActivity extends Activity {
    call(op,"",i);if(op.equals("preset")&&Playback.live!=null&&!Playback.live.applyEq(i))toast("此设备暂不支持均衡器");render();
   }).show());
  }
+ private boolean checking;
+ private String updateStatus="";
+ private String versionName="";
+ private int versionCode;
+ private String abi;
+ void readVersion(){
+  try{
+   android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),0);
+   versionName=info.versionName;versionCode=info.versionCode;
+  }catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+  abi=call("device_abi").optString("abi","");
+ }
+ private void refreshSettings(){
+  if(isDestroyed()||isFinishing()||full||tab!=3)return;
+  int y=scroll.getScrollY();render();ScrollView current=scroll;
+  current.post(()->current.scrollTo(0,y));
+ }
+ void checkUpdate(){
+  if(checking)return;
+  checking=true;refreshSettings();
+  io.execute(()->{
+   JSONObject reply=call("check_update","",versionCode);
+   runOnUiThread(()->{
+    if(isDestroyed()||isFinishing())return;
+    checking=false;
+    boolean available=reply.optBoolean("available");
+    updateStatus=reply.optString("error",reply.optString("message","检查失败，请重试"));
+    refreshSettings();
+    if(tab!=3||full||!hasWindowFocus())return;
+    AlertDialog.Builder dialog=new AlertDialog.Builder(this)
+      .setTitle(available?"发现新版本":reply.has("error")?"检查更新失败":"检查更新")
+      .setMessage(updateStatus+(available?"\n将打开适合 "+abi+" 的 APK 下载链接，安装时需在系统中确认。":""));
+    if(available){
+     dialog.setNegativeButton("稍后",null).setPositiveButton("下载 APK",(d,i)->{
+      try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(reply.optString("url"))));}
+      catch(ActivityNotFoundException e){toast("未找到可以下载 APK 的浏览器");}
+     });
+    }else if(reply.has("error")){
+     dialog.setNegativeButton("取消",null).setPositiveButton("重试",(d,i)->checkUpdate());
+    }else dialog.setPositiveButton("知道了",null);
+    dialog.show();
+   });
+  });
+ }
  void settings(){
   head("外观与歌词");
   tile("深色主题","切换界面配色",state.optBoolean("dark")?"已开启":"已关闭",()->{call("dark");render();});
@@ -195,7 +239,8 @@ public class MainActivity extends Activity {
   String[] limits=new String[101];limits[0]="不限";for(int i=1;i<=100;i++)limits[i]=i+" GB";
   setting("最大缓存","limit",limits,state.optInt("limit"));
   tile("清理缓存",call("cache").optString("size"),"清理",()->new AlertDialog.Builder(this).setTitle("清理已缓存的音频？").setMessage("保留歌单和本地导入的音乐。").setNegativeButton("取消",null).setPositiveButton("清理",(d,w)->{call("clear");render();}).show());
-  head("Rust Music  ·  0.5.1 内测版 3  ·  ARM64");
+  head("关于 Rust Music");
+  tile("版本 "+versionName+" · "+abi,checking?"正在连接 GitHub…":updateStatus.isEmpty()?"当前构建 "+versionCode:updateStatus,checking?"检查中…":"检查更新",this::checkUpdate);
   tile("系统媒体控制","在系统中管理通知和锁屏显示","管理",()->startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS").putExtra("android.provider.extra.APP_PACKAGE",getPackageName())));
  }
  void actions(JSONObject s,String k,int idx){

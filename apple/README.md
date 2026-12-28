@@ -30,6 +30,10 @@ bash Tools/mac.sh
 
 脚本使用本机签名，构建成功后在 Finder 中选中 RustMusic.app。将它拖到“应用程序”即可。该构建未做 Developer ID 签名及公证，只面向本地测试。
 
+## 检查更新
+
+在“设置 → 关于 Rust Music”中点击“检查更新”。macOS 还可从应用菜单选择“检查更新…”。检查操作会读取 GitHub 上的 updates.json，按 Apple 工程的 CFBundleVersion 比较版本。发现较新工程后可以下载 ZIP，在 Mac 上重新构建。iOS 仍需用原来的 Apple 账户和 Bundle Identifier 签名安装。
+
 ## 使用与验收
 
 - 通过“音乐库 → 导入”选择本人有权使用的音频。导入会复制到应用音乐库。“从本地列表移除”只移除条目。

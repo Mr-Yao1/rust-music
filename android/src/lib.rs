@@ -5,6 +5,7 @@ mod playlist;
 mod resolver;
 mod search;
 mod storage;
+mod updates;
 
 use jni::{
     objects::{JClass, JString},
@@ -138,6 +139,14 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     if ROOT.get().is_none() {
         return Err("尚未初始化".into());
     }
+    let abi = match std::env::consts::ARCH {
+        "aarch64" => "arm64-v8a",
+        "arm" => "armeabi-v7a",
+        "x86_64" => "x86_64",
+        _ => "unknown",
+    };
+    if op == "device_abi" { return Ok(json!({"abi":abi})); }
+    if op == "check_update" { return updates::check(abi,idx as u64); }
     let db = LIBRARY.get_or_init(|| Mutex::new(Library::load()));
     let lock = || db.lock().unwrap_or_else(|e| e.into_inner());
     match op {
