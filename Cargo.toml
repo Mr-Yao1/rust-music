@@ -1,0 +1,28 @@
+[package]
+name = "rust-music"
+version = "0.4.0"
+repository = "https://github.com/Mr-Yao1/rust-music"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Lightweight native Rust multi-source music player with Smooth-inspired glass UI, QR playlist import, floating lyrics, tray, and global hotkeys"
+
+[dependencies]
+ab_glyph = "0.2"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+urlencoding = "2"
+souvlaki = "0.8"
+raw-window-handle = "0.6"
+tray-icon = "0.19"
+global-hotkey = "0.6"
+qrcode = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,3647 @@
+use crate::auth::{self, QrStatus};
+use crate::i18n::t;
+use crate::lyrics_win::{LyricsEvent, LyricsState, NativeLyricsWindow};
+use crate::model::{
+    AccountState, Lang, LyricLine, Platform, PlayMode, Playlist, Quality, RemotePlaylistSummary,
+    SavedData, SearchFilter, Song,
+};
+use crate::player::AudioEngine;
+use crate::playlist;
+use crate::resolver;
+use crate::search;
+use crate::smtc::{SmtcController, SmtcEvent};
+use crate::storage;
+use crate::tray_hotkey::{HotkeyController, SystemAction, TrayController};
+use crate::win_platform;
+use eframe::egui::{
+    self, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Layout, Margin, Rect, RichText,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2, ViewportCommand,
+};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Search,
+    Lyrics,
+    Playlists,
+    Queue,
+    Favorites,
+    History,
+    Cache,
+    Equalizer,
+    Settings,
+}
+
+enum BgMsg {
+    UpdateChecked(crate::update::Status),
+    SearchDone(u64, Vec<Song>),
+    AudioReady {
+        req_id: u64,
+        song: Song,
+        path: PathBuf,
+        via: String,
+    },
+    AudioError {
+        req_id: u64,
+        error: String,
+    },
+    CoverReady {
+        key: String,
+        bytes: Vec<u8>,
+        path: PathBuf,
+    },
+    LyricsReady {
+        key: String,
+        lines: Vec<LyricLine>,
+    },
+    PlaylistProgress(usize, usize),
+    PlaylistImported(Result<Playlist, String>),
+    QrKeyReady(Result<String, String>),
+    QrCheckDone(String, QrStatus),
+    AccountReady(Result<(AccountState, Vec<RemotePlaylistSummary>), String>),
+    UserPlaylistsReady(Result<Vec<RemotePlaylistSummary>, String>),
+}
+
+#[derive(Clone, Copy)]
+struct Pal {
+    canvas: Color32,
+    island: Color32,
+    island_alt: Color32,
+    input: Color32,
+    line: Color32,
+    text: Color32,
+    dim: Color32,
+    faint: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    track: Color32,
+    row_hover: Color32,
+}
+
+fn palette(dark: bool) -> Pal {
+    if dark {
+        Pal {
+            canvas: Color32::from_rgb(33, 34, 42),
+            island: Color32::from_rgb(76, 78, 89),
+            island_alt: Color32::from_rgba_unmultiplied(55, 57, 68, 224),
+            input: Color32::from_rgb(39, 41, 50),
+            line: Color32::from_white_alpha(30),
+            text: Color32::from_rgb(238, 241, 247),
+            dim: Color32::from_rgb(142, 152, 170),
+            faint: Color32::from_rgb(167, 171, 187),
+            accent: Color32::from_rgb(118, 151, 255),
+            accent_soft: Color32::from_rgb(41, 53, 83),
+            track: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            row_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+        }
+    } else {
+        Pal {
+            canvas: Color32::from_rgb(218, 218, 227),
+            island: Color32::from_rgb(251, 251, 253),
+            island_alt: Color32::from_rgb(237, 237, 242),
+            input: Color32::from_rgb(222, 222, 227),
+            line: Color32::from_black_alpha(22),
+            text: Color32::from_rgb(23, 24, 29),
+            dim: Color32::from_rgb(75, 76, 83),
+            faint: Color32::from_rgb(105, 106, 115),
+            accent: Color32::from_rgb(90, 116, 191),
+            accent_soft: Color32::from_rgb(191, 196, 212),
+            track: Color32::from_rgb(188, 189, 198),
+            row_hover: Color32::from_white_alpha(44),
+        }
+    }
+}
+
+pub struct MusicApp {
+    saved: SavedData,
+    audio: AudioEngine,
+    smtc: Option<SmtcController>,
+    smtc_tx: Sender<SmtcEvent>,
+    smtc_rx: Receiver<SmtcEvent>,
+    tray: Option<TrayController>,
+    hotkeys: HotkeyController,
+    bg_tx: Sender<BgMsg>,
+    bg_rx: Receiver<BgMsg>,
+
+    nav: NavTab,
+    search_input: String,
+    search_filter: SearchFilter,
+    search_results: Vec<Song>,
+    searching: bool,
+    search_seq: u64,
+    last_query: String,
+
+    playlist_input: String,
+    importing_playlist: bool,
+    import_progress: Option<(usize, usize)>,
+    selected_playlist: Option<String>,
+
+    // QR login & account playlists
+    qr_open: bool,
+    qr_unikey: Option<String>,
+    qr_tex: Option<TextureHandle>,
+    qr_status_text: String,
+    qr_polling: bool,
+    qr_last_poll: Instant,
+    cookie_input: String,
+    logging_in_cookie: bool,
+    remote_playlists: Vec<RemotePlaylistSummary>,
+    loading_remote_playlists: bool,
+
+    queue: Vec<Song>,
+    current_index: Option<usize>,
+    current_song: Option<Song>,
+    current_via: String,
+    loading_audio: bool,
+    play_seq: u64,
+
+    cover_tex: Option<TextureHandle>,
+    cover_key: Option<String>,
+    cover_path: Option<PathBuf>,
+
+    lyrics: Vec<LyricLine>,
+    lyrics_key: Option<String>,
+
+    status_msg: String,
+    error_msg: Option<String>,
+
+    seeking_pos: Option<f64>,
+    last_smtc_state: (bool, bool, String),
+    last_smtc_sync: Instant,
+    cache_bytes: u64,
+    cache_input: u32,
+    last_cache_check: Instant,
+
+    hidden_to_tray: bool,
+    force_quit: bool,
+    last_lang: Lang,
+    start_instant: Instant,
+    lyrics_win: NativeLyricsWindow,
+    chrome_dark_synced: Option<bool>,
+    lazy_fonts: LazyFonts,
+    appearance_open: bool,
+    brand_logo: TextureHandle,
+    surface: crate::appearance::Surface,
+    font_input: String,
+    font_error: bool,
+    startup: bool,
+    startup_error: bool,
+    update_status: crate::update::Status,
+}
+
+impl MusicApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let saved = storage::load_state();
+        let cache_input = saved.settings.cache_gb.max(1);
+        let initial_bytes = storage::maintain_cache(saved.settings.cache_gb, None);
+        let lang = saved.settings.language;
+        let audio = AudioEngine::new(saved.settings.volume);
+        *audio.eq.lock().unwrap() = saved.settings.eq;
+        let (smtc_tx, smtc_rx) = channel();
+        let (bg_tx, bg_rx) = channel();
+        let tray = TrayController::new(lang);
+        let hotkeys = HotkeyController::new(saved.settings.global_hotkeys);
+        let mut lazy_fonts = LazyFonts::new();
+        lazy_fonts.init_base(&cc.egui_ctx);
+        let font_input = saved.settings.appearance.font.clone();
+        let font_error = !font_input.is_empty() && !lazy_fonts.custom(&cc.egui_ctx, &font_input);
+        // If user already has saved JP/KR songs in favorites/history/playlists, pre-warm only what's needed
+        for s in saved.favorites.iter().chain(saved.history.iter()).take(200) {
+            lazy_fonts.ensure_for_text(&cc.egui_ctx, &s.title);
+            lazy_fonts.ensure_for_text(&cc.egui_ctx, &s.artist);
+        }
+
+        let selected_playlist = saved.playlists.first().map(|p| p.id.clone());
+        let status_msg = t(
+            lang,
+            "多源聚合就绪  ·  源一 · 源二 · 源三",
+            "Ready  ·  Src 1 · Src 2 · Src 3",
+        )
+        .to_string();
+
+        let mut app = Self {
+            saved,
+            audio,
+            smtc: None,
+            smtc_tx,
+            smtc_rx,
+            tray,
+            hotkeys,
+            bg_tx,
+            bg_rx,
+            nav: NavTab::Search,
+            search_input: String::new(),
+            search_filter: SearchFilter::All,
+            search_results: Vec::new(),
+            searching: false,
+            search_seq: 0,
+            last_query: String::new(),
+            playlist_input: String::new(),
+            importing_playlist: false,
+            import_progress: None,
+            selected_playlist,
+            qr_open: false,
+            qr_unikey: None,
+            qr_tex: None,
+            qr_status_text: String::new(),
+            qr_polling: false,
+            qr_last_poll: Instant::now(),
+            cookie_input: String::new(),
+            logging_in_cookie: false,
+            remote_playlists: Vec::new(),
+            loading_remote_playlists: false,
+            queue: Vec::new(),
+            current_index: None,
+            current_song: None,
+            current_via: String::new(),
+            loading_audio: false,
+            play_seq: 0,
+            cover_tex: None,
+            cover_key: None,
+            cover_path: None,
+            lyrics: Vec::new(),
+            lyrics_key: None,
+            status_msg,
+            error_msg: None,
+            seeking_pos: None,
+            last_smtc_state: (false, false, String::new()),
+            last_smtc_sync: Instant::now(),
+            cache_bytes: initial_bytes,
+            cache_input,
+            last_cache_check: Instant::now(),
+            hidden_to_tray: false,
+            force_quit: false,
+            last_lang: lang,
+            start_instant: Instant::now(),
+            lyrics_win: NativeLyricsWindow::new(),
+            chrome_dark_synced: None,
+            lazy_fonts,
+            appearance_open: false,
+            brand_logo: {
+                let (_, pixels) = crate::tray_hotkey::build_r_icon_rgba(64);
+                cc.egui_ctx.load_texture(
+                    "Rust Music R",
+                    ColorImage::from_rgba_unmultiplied([64, 64], &pixels),
+                    TextureOptions::LINEAR,
+                )
+            },
+            surface: crate::appearance::Surface::new(cc.egui_ctx.clone()),
+            font_input,
+            font_error,
+            startup: crate::appearance::startup_enabled(),
+            startup_error: false,
+            update_status: crate::update::Status::Idle,
+        };
+        apply_theme(&cc.egui_ctx, app.saved.settings.dark_mode);
+        if !app.saved.history.is_empty() {
+            app.queue = app.saved.history.clone();
+        }
+        // Automatically refresh remote playlists if user already logged in before
+        if app.saved.account.is_some() {
+            app.refresh_remote_playlists(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn lang(&self) -> Lang {
+        self.saved.settings.language
+    }
+
+    fn persist(&self) {
+        storage::save_state(&self.saved);
+    }
+
+    fn set_language(&mut self, lang: Lang) {
+        self.saved.settings.language = lang;
+        if lang != self.last_lang {
+            self.last_lang = lang;
+            if let Some(tray) = &self.tray {
+                tray.update_language(lang);
+            }
+            self.status_msg = t(
+                lang,
+                "界面语言已切换为简体中文",
+                "Interface language switched to English",
+            )
+            .to_string();
+        }
+        self.persist();
+    }
+
+    fn start_qr_login(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        self.qr_open = true;
+        self.qr_unikey = None;
+        self.qr_tex = None;
+        self.qr_polling = false;
+        self.qr_status_text = t(lang, "正在生成二维码…", "Generating QR code…").to_string();
+
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = auth::create_qr_unikey();
+            let _ = tx.send(BgMsg::QrKeyReady(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_cookie_login(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let Some(cookie) = auth::normalize_cookie(&self.cookie_input) else {
+            self.qr_status_text = t(
+                lang,
+                "请输入有效的 MUSIC_U 值或完整 Cookie 字符串",
+                "Enter a valid MUSIC_U token or full Cookie string",
+            )
+            .to_string();
+            return;
+        };
+        self.logging_in_cookie = true;
+        self.qr_polling = false;
+        self.qr_status_text = t(
+            lang,
+            "正在验证 Cookie 并拉取歌单…",
+            "Verifying Cookie & loading playlists…",
+        )
+        .to_string();
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = auth::fetch_account(&cookie).and_then(|acc| {
+                let lists = auth::fetch_user_playlists(acc.uid, &acc.cookie)?;
+                Ok((acc, lists))
+            });
+            let _ = tx.send(BgMsg::AccountReady(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn refresh_remote_playlists(&mut self, ctx: &egui::Context) {
+        let Some(acc) = self.saved.account.clone() else {
+            return;
+        };
+        self.loading_remote_playlists = true;
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = auth::fetch_user_playlists(acc.uid, &acc.cookie);
+            let _ = tx.send(BgMsg::UserPlaylistsReady(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn import_playlist_id(&mut self, raw: String, ctx: &egui::Context) {
+        if raw.trim().is_empty() || self.importing_playlist {
+            return;
+        }
+        let lang = self.lang();
+        self.importing_playlist = true;
+        self.import_progress = None;
+        self.error_msg = None;
+        self.status_msg = t(lang, "正在导入歌单…", "Importing playlist…").to_string();
+        let cookie = self.saved.account.as_ref().map(|a| a.cookie.clone());
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_c.clone();
+            let res = playlist::import_playlist(&raw, cookie.as_deref(), move |done, total| {
+                let _ = tx_p.send(BgMsg::PlaylistProgress(done, total));
+                ctx_p.request_repaint();
+            });
+            let _ = tx.send(BgMsg::PlaylistImported(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_search(&mut self, ctx: &egui::Context) {
+        let q = self.search_input.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let lang = self.lang();
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let filter = self.search_filter;
+        self.searching = true;
+        self.last_query = q.clone();
+        self.error_msg = None;
+        self.status_msg = match lang {
+            Lang::Zh => format!("正在聚合搜索「{q}」…"),
+            Lang::En => format!("Searching \"{q}\"…"),
+        };
+        self.nav = NavTab::Search;
+
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let results = search::search_all(&q, filter, 15);
+            let _ = tx.send(BgMsg::SearchDone(seq, results));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn play_from_list(&mut self, list: &[Song], index: usize, ctx: &egui::Context) {
+        if list.is_empty() || index >= list.len() {
+            return;
+        }
+        self.queue = list.to_vec();
+        self.play_index(index, ctx);
+    }
+
+    fn play_index(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(song) = self.queue.get(index).cloned() else {
+            return;
+        };
+        let lang = self.lang();
+        self.current_index = Some(index);
+        self.current_song = Some(song.clone());
+        self.current_via = t(lang, "解析中…", "Resolving…").to_string();
+        self.loading_audio = true;
+        self.error_msg = None;
+        self.status_msg = match lang {
+            Lang::Zh => format!("正在解析：{} - {}", song.title, song.artist),
+            Lang::En => format!("Resolving: {} - {}", song.title, song.artist),
+        };
+        self.seeking_pos = None;
+
+        let key = song.unique_key();
+        self.saved.history.retain(|s| s.unique_key() != key);
+        self.saved.history.insert(0, song.clone());
+        self.saved.history.truncate(80);
+        self.persist();
+
+        if let Some(smtc) = &mut self.smtc {
+            smtc.set_metadata(&song, None, song.duration_secs as f64);
+        }
+
+        self.play_seq += 1;
+        let req_id = self.play_seq;
+        let quality = self.saved.settings.quality;
+        let tx = self.bg_tx.clone();
+        let ctx_a = ctx.clone();
+        let song_a = song.clone();
+        thread::spawn(move || {
+            match resolver::fetch_audio_file(&song_a, quality) {
+                Ok((path, via)) => {
+                    let _ = tx.send(BgMsg::AudioReady {
+                        req_id,
+                        song: song_a,
+                        path,
+                        via,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(BgMsg::AudioError { req_id, error });
+                }
+            }
+            ctx_a.request_repaint();
+        });
+
+        if self.cover_key.as_deref() != Some(&key) {
+            self.cover_tex = None;
+            self.cover_path = None;
+            self.cover_key = Some(key.clone());
+            let tx_c = self.bg_tx.clone();
+            let ctx_c = ctx.clone();
+            let song_c = song.clone();
+            let key_c = key.clone();
+            thread::spawn(move || {
+                if let Some((bytes, path)) = resolver::fetch_cover_bytes(&song_c) {
+                    let _ = tx_c.send(BgMsg::CoverReady {
+                        key: key_c,
+                        bytes,
+                        path,
+                    });
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+
+        if self.lyrics_key.as_deref() != Some(&key) {
+            self.lyrics.clear();
+            self.lyrics_key = Some(key.clone());
+            let tx_l = self.bg_tx.clone();
+            let ctx_l = ctx.clone();
+            let song_l = song;
+            let key_l = key;
+            thread::spawn(move || {
+                let lines = resolver::fetch_lyrics(&song_l);
+                let _ = tx_l.send(BgMsg::LyricsReady { key: key_l, lines });
+                ctx_l.request_repaint();
+            });
+        }
+    }
+
+    fn play_next(&mut self, manual: bool, ctx: &egui::Context) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let len = self.queue.len();
+        let next = match (self.saved.settings.play_mode, self.current_index) {
+            (PlayMode::SingleLoop, Some(i)) if !manual => i,
+            (PlayMode::Shuffle, Some(i)) if len > 1 => {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize)
+                    .unwrap_or(1);
+                let mut pick = nanos % len;
+                if pick == i {
+                    pick = (pick + 1) % len;
+                }
+                pick
+            }
+            (_, Some(i)) => (i + 1) % len,
+            (_, None) => 0,
+        };
+        self.play_index(next, ctx);
+    }
+
+    fn play_prev(&mut self, ctx: &egui::Context) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let len = self.queue.len();
+        let prev = match self.current_index {
+            Some(0) | None => len - 1,
+            Some(i) => i - 1,
+        };
+        self.play_index(prev, ctx);
+    }
+
+    fn toggle_play_pause(&mut self, ctx: &egui::Context) {
+        let snap = self.audio.snapshot();
+        if snap.is_playing {
+            self.audio.pause();
+        } else if snap.is_paused {
+            self.audio.resume();
+        } else if let Some(idx) = self.current_index {
+            self.play_index(idx, ctx);
+        } else if !self.queue.is_empty() {
+            self.play_index(0, ctx);
+        }
+    }
+
+    fn adjust_volume(&mut self, delta: f32) {
+        let v = (self.saved.settings.volume + delta).clamp(0.0, 1.0);
+        self.saved.settings.volume = v;
+        self.audio.set_volume(v);
+        self.persist();
+    }
+
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = true;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn handle_system_action(&mut self, act: SystemAction, ctx: &egui::Context) {
+        match act {
+            SystemAction::ShowWindow => self.show_main_window(ctx),
+            SystemAction::TogglePlay => self.toggle_play_pause(ctx),
+            SystemAction::Prev => self.play_prev(ctx),
+            SystemAction::Next => self.play_next(true, ctx),
+            SystemAction::ToggleLyrics => {
+                self.saved.settings.show_floating_lyrics =
+                    !self.saved.settings.show_floating_lyrics;
+                self.persist();
+            }
+            SystemAction::VolUp => self.adjust_volume(0.05),
+            SystemAction::VolDown => self.adjust_volume(-0.05),
+            SystemAction::Quit => {
+                self.force_quit = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn is_favorite(&self, song: &Song) -> bool {
+        let key = song.unique_key();
+        self.saved.favorites.iter().any(|s| s.unique_key() == key)
+    }
+
+    fn toggle_favorite(&mut self, song: &Song) {
+        let key = song.unique_key();
+        if let Some(pos) = self
+            .saved
+            .favorites
+            .iter()
+            .position(|s| s.unique_key() == key)
+        {
+            self.saved.favorites.remove(pos);
+        } else {
+            self.saved.favorites.insert(0, song.clone());
+        }
+        self.persist();
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgMsg::UpdateChecked(status) => self.update_status = status,
+                BgMsg::SearchDone(seq, results) => {
+                    if seq == self.search_seq {
+                        self.searching = false;
+                        for s in &results {
+                            self.lazy_fonts.ensure_for_text(ctx, &s.title);
+                            self.lazy_fonts.ensure_for_text(ctx, &s.artist);
+                            self.lazy_fonts.ensure_for_text(ctx, &s.album);
+                        }
+                        self.search_results = results;
+                        let s1 = self
+                            .search_results
+                            .iter()
+                            .filter(|s| s.platform == Platform::Kuwo)
+                            .count();
+                        let s2 = self
+                            .search_results
+                            .iter()
+                            .filter(|s| s.platform == Platform::QQ)
+                            .count();
+                        let s3 = self
+                            .search_results
+                            .iter()
+                            .filter(|s| s.platform == Platform::Netease)
+                            .count();
+                        self.status_msg = match lang {
+                            Lang::Zh => format!(
+                                "「{}」· 共 {} 首（源一 {} · 源二 {} · 源三 {}）",
+                                self.last_query,
+                                self.search_results.len(),
+                                s1,
+                                s2,
+                                s3
+                            ),
+                            Lang::En => format!(
+                                "\"{}\" · {} tracks (S1 {} · S2 {} · S3 {})",
+                                self.last_query,
+                                self.search_results.len(),
+                                s1,
+                                s2,
+                                s3
+                            ),
+                        };
+                    }
+                }
+                BgMsg::AudioReady {
+                    req_id,
+                    song,
+                    path,
+                    via,
+                } => {
+                    if req_id == self.play_seq {
+                        self.loading_audio = false;
+                        self.current_via = via.clone();
+                        self.error_msg = None;
+                        self.status_msg = match lang {
+                            Lang::Zh => {
+                                format!("正在播放  {} - {}  [{}]", song.title, song.artist, via)
+                            }
+                            Lang::En => {
+                                format!("Playing  {} - {}  [{}]", song.title, song.artist, via)
+                            }
+                        };
+                        self.audio.play_file(path, self.saved.settings.volume);
+                        self.cache_bytes = storage::maintain_cache(
+                            self.saved.settings.cache_gb,
+                            self.current_song.as_ref(),
+                        );
+                        if let Some(smtc) = &mut self.smtc {
+                            smtc.set_metadata(
+                                &song,
+                                self.cover_path.as_deref(),
+                                song.duration_secs as f64,
+                            );
+                        }
+                    }
+                }
+                BgMsg::AudioError { req_id, error } => {
+                    if req_id == self.play_seq {
+                        self.loading_audio = false;
+                        self.current_via = t(lang, "解析失败", "Failed").to_string();
+                        self.error_msg = Some(error.clone());
+                        self.status_msg = error;
+                    }
+                }
+                BgMsg::CoverReady { key, bytes, path } => {
+                    if self.cover_key.as_deref() == Some(&key) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            self.cover_tex = Some(ctx.load_texture(
+                                format!("cover_{key}"),
+                                color_img,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                        self.cover_path = Some(path);
+                        if let (Some(smtc), Some(song)) = (&mut self.smtc, &self.current_song) {
+                            let snap = self.audio.snapshot();
+                            smtc.set_metadata(
+                                song,
+                                self.cover_path.as_deref(),
+                                if snap.duration_secs > 0.0 {
+                                    snap.duration_secs
+                                } else {
+                                    song.duration_secs as f64
+                                },
+                            );
+                        }
+                    }
+                }
+                BgMsg::LyricsReady { key, lines } => {
+                    if self.lyrics_key.as_deref() == Some(&key) {
+                        for l in &lines {
+                            self.lazy_fonts.ensure_for_text(ctx, &l.text);
+                            self.lazy_fonts.ensure_for_text(ctx, &l.translation);
+                        }
+                        self.lyrics = lines;
+                    }
+                }
+                BgMsg::PlaylistProgress(done, total) => {
+                    self.import_progress = Some((done, total));
+                    self.status_msg = match lang {
+                        Lang::Zh => format!("正在导入歌单… {done} / {total} 首"),
+                        Lang::En => format!("Importing playlist… {done} / {total} tracks"),
+                    };
+                }
+                BgMsg::PlaylistImported(res) => {
+                    self.importing_playlist = false;
+                    self.import_progress = None;
+                    match res {
+                        Ok(pl) => {
+                            self.lazy_fonts.ensure_for_text(ctx, &pl.name);
+                            for s in pl.songs.iter().take(200) {
+                                self.lazy_fonts.ensure_for_text(ctx, &s.title);
+                                self.lazy_fonts.ensure_for_text(ctx, &s.artist);
+                            }
+                            let count = pl.songs.len();
+                            let name = pl.name.clone();
+                            let id = pl.id.clone();
+                            if let Some(pos) = self.saved.playlists.iter().position(|p| p.id == id)
+                            {
+                                self.saved.playlists[pos] = pl;
+                            } else {
+                                self.saved.playlists.insert(0, pl);
+                            }
+                            self.selected_playlist = Some(id);
+                            self.playlist_input.clear();
+                            self.error_msg = None;
+                            self.persist();
+                            self.status_msg = match lang {
+                                Lang::Zh => format!("已导入歌单「{name}」（{count} 首）"),
+                                Lang::En => format!("Imported \"{name}\" ({count} tracks)"),
+                            };
+                        }
+                        Err(e) => {
+                            self.error_msg = Some(e.clone());
+                            self.status_msg = e;
+                        }
+                    }
+                }
+                BgMsg::QrKeyReady(res) => match res {
+                    Ok(key) => {
+                        let url = auth::qr_login_url(&key);
+                        if let Some((dim, rgba)) = auth::render_qr_rgba(&url, 6, 2) {
+                            let ci = ColorImage::from_rgba_unmultiplied([dim, dim], &rgba);
+                            self.qr_tex = Some(ctx.load_texture(
+                                format!("qr_{key}"),
+                                ci,
+                                TextureOptions::NEAREST,
+                            ));
+                        }
+                        self.qr_unikey = Some(key);
+                        self.qr_polling = true;
+                        self.qr_last_poll = Instant::now();
+                        self.qr_status_text = t(
+                            lang,
+                            "请使用手机 App 扫码登录",
+                            "Scan with mobile app to sign in",
+                        )
+                        .to_string();
+                    }
+                    Err(e) => {
+                        self.qr_status_text = e;
+                        self.qr_polling = false;
+                    }
+                },
+                BgMsg::QrCheckDone(key, status) => {
+                    if self.qr_unikey.as_deref() != Some(key.as_str()) {
+                        continue;
+                    }
+                    match status {
+                        QrStatus::WaitingScan => {
+                            self.qr_status_text =
+                                t(lang, "等待扫码…", "Waiting for scan…").to_string();
+                        }
+                        QrStatus::WaitingConfirm => {
+                            self.qr_status_text = t(
+                                lang,
+                                "已扫码，请在手机上确认登录",
+                                "Scanned — confirm on your phone",
+                            )
+                            .to_string();
+                        }
+                        QrStatus::Expired => {
+                            self.qr_polling = false;
+                            self.qr_status_text = t(
+                                lang,
+                                "二维码已过期，请点击刷新",
+                                "QR code expired — click Refresh",
+                            )
+                            .to_string();
+                        }
+                        QrStatus::RiskBlocked => {
+                            self.qr_polling = false;
+                            self.qr_status_text = t(
+                                lang,
+                                "触发安全验证 (8821)：请刷新重试，或直接粘贴下方 MUSIC_U Cookie 登录",
+                                "Security check (8821): retry QR or paste MUSIC_U Cookie below",
+                            )
+                            .to_string();
+                        }
+                        QrStatus::Authorized { cookie } => {
+                            self.qr_polling = false;
+                            self.qr_status_text = t(
+                                lang,
+                                "登录成功，正在加载歌单…",
+                                "Signed in, loading playlists…",
+                            )
+                            .to_string();
+                            let tx = self.bg_tx.clone();
+                            let ctx_c = ctx.clone();
+                            thread::spawn(move || {
+                                let res = auth::fetch_account(&cookie).and_then(|acc| {
+                                    let lists = auth::fetch_user_playlists(acc.uid, &acc.cookie)?;
+                                    Ok((acc, lists))
+                                });
+                                let _ = tx.send(BgMsg::AccountReady(res));
+                                ctx_c.request_repaint();
+                            });
+                        }
+                        QrStatus::Error(e) => {
+                            self.qr_status_text = e;
+                        }
+                    }
+                }
+                BgMsg::AccountReady(res) => {
+                    self.logging_in_cookie = false;
+                    match res {
+                        Ok((acc, lists)) => {
+                            let name = acc.nickname.clone();
+                            let n = lists.len();
+                            self.saved.account = Some(acc);
+                            self.remote_playlists = lists;
+                            self.qr_open = false;
+                            self.qr_unikey = None;
+                            self.qr_tex = None;
+                            self.qr_polling = false;
+                            self.cookie_input.clear();
+                            self.error_msg = None;
+                            self.persist();
+                            self.status_msg = match lang {
+                                Lang::Zh => format!("已登录「{name}」，获取到 {n} 个歌单"),
+                                Lang::En => format!("Signed in as \"{name}\", {n} playlists found"),
+                            };
+                        }
+                        Err(e) => {
+                            self.error_msg = Some(e.clone());
+                            self.qr_status_text = e;
+                        }
+                    }
+                }
+                BgMsg::UserPlaylistsReady(res) => {
+                    self.loading_remote_playlists = false;
+                    match res {
+                        Ok(lists) => {
+                            self.remote_playlists = lists;
+                        }
+                        Err(e) => {
+                            self.error_msg = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_qr(&mut self, ctx: &egui::Context) {
+        if self.qr_open && self.qr_polling && self.qr_last_poll.elapsed() >= Duration::from_secs(2)
+        {
+            if let Some(key) = self.qr_unikey.clone() {
+                self.qr_last_poll = Instant::now();
+                let tx = self.bg_tx.clone();
+                let ctx_c = ctx.clone();
+                thread::spawn(move || {
+                    let st = auth::check_qr_status(&key);
+                    let _ = tx.send(BgMsg::QrCheckDone(key, st));
+                    ctx_c.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn poll_smtc(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.smtc_rx.try_recv() {
+            match ev {
+                SmtcEvent::Play => self.audio.resume(),
+                SmtcEvent::Pause => self.audio.pause(),
+                SmtcEvent::Toggle => self.toggle_play_pause(ctx),
+                SmtcEvent::Next => self.play_next(true, ctx),
+                SmtcEvent::Prev => self.play_prev(ctx),
+                SmtcEvent::Stop => self.audio.stop(),
+                SmtcEvent::SeekBy(delta) => {
+                    let snap = self.audio.snapshot();
+                    let target = (snap.position_secs + delta).max(0.0);
+                    self.audio.seek(target);
+                }
+                SmtcEvent::SetPosition(pos) => self.audio.seek(pos),
+            }
+        }
+    }
+
+    fn poll_tray_and_hotkeys(&mut self, ctx: &egui::Context) {
+        let mut actions = Vec::new();
+        if let Some(tray) = &self.tray {
+            actions.extend(tray.poll());
+        }
+        actions.extend(self.hotkeys.poll());
+        for act in actions {
+            self.handle_system_action(act, ctx);
+        }
+    }
+
+    fn sync_smtc(&mut self, snap: &crate::player::AudioSnapshot) {
+        let Some(smtc) = &mut self.smtc else { return };
+        let key = self
+            .current_song
+            .as_ref()
+            .map(|s| s.unique_key())
+            .unwrap_or_default();
+        let next_state = (snap.is_playing, snap.is_paused, key);
+        if next_state != self.last_smtc_state || self.last_smtc_sync.elapsed().as_secs_f32() >= 1.0
+        {
+            smtc.set_playback(snap.is_playing, snap.is_paused, snap.position_secs);
+            self.last_smtc_state = next_state;
+            self.last_smtc_sync = Instant::now();
+        }
+    }
+
+    fn sync_native_lyrics(&mut self, ctx: &egui::Context, snap: &crate::player::AudioSnapshot) {
+        let mut changed = false;
+        for ev in self.lyrics_win.poll_events() {
+            match ev {
+                LyricsEvent::Prev => self.play_prev(ctx),
+                LyricsEvent::Play => self.toggle_play_pause(ctx),
+                LyricsEvent::Next => self.play_next(true, ctx),
+                LyricsEvent::Translate => {
+                    self.saved.settings.translate ^= true;
+                    changed = true;
+                }
+                LyricsEvent::SubSize(d) => {
+                    let s = &mut self.saved.settings;
+                    s.sub_size = (s.sub_size + d).clamp(12., 36.);
+                    changed = true;
+                }
+                LyricsEvent::Color | LyricsEvent::SubColor => {
+                    let s = &mut self.saved.settings;
+                    let c = if matches!(ev, LyricsEvent::Color) {
+                        &mut s.color
+                    } else {
+                        &mut s.sub_color
+                    };
+                    let colors = [
+                        [125, 184, 255],
+                        [255, 255, 255],
+                        [255, 215, 100],
+                        [255, 152, 195],
+                        [106, 240, 198],
+                        [196, 166, 255],
+                    ];
+                    *c = colors[colors
+                        .iter()
+                        .position(|v| v == c)
+                        .map_or(0, |i| (i + 1) % colors.len())];
+                    changed = true;
+                }
+                LyricsEvent::Close => {
+                    self.saved.settings.show_floating_lyrics = false;
+                    changed = true;
+                }
+                LyricsEvent::ToggleLock => {
+                    self.saved.settings.floating_lyrics_locked =
+                        !self.saved.settings.floating_lyrics_locked;
+                    changed = true;
+                }
+                LyricsEvent::SizeDelta(d) => {
+                    self.saved.settings.floating_lyrics_size =
+                        (self.saved.settings.floating_lyrics_size + d).clamp(16.0, 44.0);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist();
+        }
+
+        let lang = self.lang();
+        let active_idx = self
+            .lyrics
+            .iter()
+            .rposition(|l| l.time_secs <= snap.position_secs + 0.25);
+
+        let current = if let Some(line) = active_idx.and_then(|i| self.lyrics.get(i)) {
+            line.text.clone()
+        } else if let Some(song) = &self.current_song {
+            if self.lyrics.is_empty() {
+                format!("♪  {} - {}", song.title, song.artist)
+            } else {
+                format!("{} - {}", song.title, song.artist)
+            }
+        } else {
+            t(lang, "等待播放…", "Waiting for playback…").to_string()
+        };
+
+        let next = active_idx
+            .and_then(|i| self.lyrics.get(i + 1))
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+
+        let s = &self.saved.settings;
+        let next = if s.translate {
+            active_idx
+                .and_then(|i| self.lyrics.get(i))
+                .filter(|l| !l.translation.is_empty())
+                .map(|l| l.translation.clone())
+                .unwrap_or(next)
+        } else {
+            next
+        };
+        self.lyrics_win.update(LyricsState {
+            color: s.color,
+            sub_color: s.sub_color,
+            sub_size: s.sub_size,
+            playing: snap.is_playing,
+            translate: s.translate,
+            visible: self.saved.settings.show_floating_lyrics,
+            locked: self.saved.settings.floating_lyrics_locked,
+            font_size: self.saved.settings.floating_lyrics_size,
+            current,
+            next,
+            zh: lang == Lang::Zh,
+        });
+    }
+
+    fn draw_wave(&self, ui: &mut egui::Ui, playing: bool, color: Color32, size: Vec2) {
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let bars = 4usize;
+        let gap = 2.5_f32;
+        let bw = (rect.width() - gap * (bars - 1) as f32) / bars as f32;
+        let t = self.start_instant.elapsed().as_secs_f32();
+        for i in 0..bars {
+            let phase = t * (4.2 + i as f32 * 0.9) + i as f32 * 1.7;
+            let amp = if playing {
+                0.28 + 0.72 * ((phase.sin() + 1.0) * 0.5)
+            } else {
+                0.22
+            };
+            let bh = (rect.height() * amp).max(3.0);
+            let x = rect.min.x + i as f32 * (bw + gap);
+            let y = rect.max.y - bh;
+            ui.painter().rect_filled(
+                Rect::from_min_size(egui::pos2(x, y), Vec2::new(bw, bh)),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+    }
+
+    fn render_song_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        songs: &[Song],
+        allow_remove: bool,
+        pal: Pal,
+        is_playing_audio: bool,
+        ctx: &egui::Context,
+    ) {
+        let lang = self.lang();
+        let current_key = self.current_song.as_ref().map(|s| s.unique_key());
+        let mut play_idx: Option<usize> = None;
+        let mut fav_song: Option<Song> = None;
+        let mut remove_idx: Option<usize> = None;
+
+        if songs.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(90.0);
+                ui.painter();
+                ui.label(
+                    RichText::new("♪")
+                        .size(44.0)
+                        .color(pal.accent.linear_multiply(0.45)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(t(lang, "这里暂时没有歌曲", "No tracks here yet"))
+                        .size(16.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(4.0);
+                let hint = match self.nav {
+                    NavTab::Cache => t(
+                        lang,
+                        "播放过的歌曲会自动缓存在这里",
+                        "Played tracks are cached here",
+                    ),
+                    NavTab::Favorites => t(
+                        lang,
+                        "点击歌曲旁的爱心即可收藏",
+                        "Use the heart beside a track to save it",
+                    ),
+                    NavTab::Queue => t(
+                        lang,
+                        "播放歌曲后会在这里显示队列",
+                        "Start listening to fill your queue",
+                    ),
+                    NavTab::History => t(
+                        lang,
+                        "播放过的歌曲会显示在这里",
+                        "Your recent tracks appear here",
+                    ),
+                    _ => t(
+                        lang,
+                        "输入歌名、歌手或专辑开始搜索",
+                        "Search by title, artist or album",
+                    ),
+                };
+                ui.label(RichText::new(hint).size(13.).color(pal.dim));
+            });
+            return;
+        }
+
+        let row_height = 42.0_f32;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, songs.len(), |ui, row_range| {
+                for i in row_range {
+                    let song = &songs[i];
+                    let is_curr = current_key.as_deref() == Some(song.unique_key().as_str());
+                    let is_fav = self.is_favorite(song);
+
+                    let row_id = ui.make_persistent_id(("row", i, &song.id));
+                    let hovered = ui.ctx().read_response(row_id).is_some_and(|r| r.hovered());
+                    let bg = if is_curr {
+                        pal.accent_soft
+                    } else if hovered {
+                        pal.row_hover
+                    } else {
+                        pal.island_alt
+                    };
+
+                    let frame = egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::symmetric(12, 7));
+
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.set_height(24.0);
+                            ui.horizontal(|ui| {
+                                // Index or live mini wave
+                                if is_curr {
+                                    self.draw_wave(
+                                        ui,
+                                        is_playing_audio,
+                                        pal.accent,
+                                        Vec2::new(20.0, 14.0),
+                                    );
+                                    ui.add_space(6.0);
+                                } else {
+                                    let idx_rt = RichText::new(format!("{:>3}", i + 1))
+                                        .size(12.0)
+                                        .color(pal.faint);
+                                    if ui
+                                        .add_sized(
+                                            [32.0, 22.0],
+                                            egui::Button::new(idx_rt).frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        play_idx = Some(i);
+                                    }
+                                }
+
+                                badge(ui, song.platform);
+                                ui.add_space(6.0);
+
+                                let avail = (ui.available_width() - 160.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(avail, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let title_rt = RichText::new(&song.title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(if is_curr { pal.accent } else { pal.text });
+                                        ui.add(
+                                            egui::Label::new(title_rt).truncate().selectable(false),
+                                        );
+                                        ui.add_space(10.0);
+                                        let sub = if song.album.is_empty() {
+                                            song.artist.clone()
+                                        } else {
+                                            format!("{}  ·  {}", song.artist, song.album)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub).size(12.0).color(pal.dim),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    },
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if allow_remove
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×").size(14.0).color(pal.dim),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(t(lang, "移除", "Remove"))
+                                            .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                    let heart = if is_fav {
+                                        RichText::new("♥").color(Color32::from_rgb(235, 87, 98))
+                                    } else {
+                                        RichText::new("♡").color(pal.faint)
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(heart).frame(false))
+                                        .on_hover_text(if is_fav {
+                                            t(lang, "取消收藏", "Unfavorite")
+                                        } else {
+                                            t(lang, "收藏", "Favorite")
+                                        })
+                                        .clicked()
+                                    {
+                                        fav_song = Some(song.clone());
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(song.format_duration())
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(pal.faint),
+                                    );
+                                });
+                            });
+                        })
+                        .response;
+
+                    let clicked = ui.interact(resp.rect, row_id, Sense::click());
+                    if clicked.double_clicked() {
+                        play_idx = Some(i);
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some(i) = play_idx {
+            self.play_from_list(songs, i, ctx);
+        }
+        if let Some(s) = fav_song {
+            self.toggle_favorite(&s);
+        }
+        if let Some(i) = remove_idx {
+            match self.nav {
+                NavTab::Queue => {
+                    if i < self.queue.len() {
+                        self.queue.remove(i);
+                        if let Some(ci) = self.current_index {
+                            if i < ci {
+                                self.current_index = Some(ci - 1);
+                            } else if i == ci {
+                                self.current_index = None;
+                            }
+                        }
+                    }
+                }
+                NavTab::Favorites => {
+                    if i < self.saved.favorites.len() {
+                        self.saved.favorites.remove(i);
+                        self.persist();
+                    }
+                }
+                NavTab::History => {
+                    if i < self.saved.history.len() {
+                        self.saved.history.remove(i);
+                        self.persist();
+                    }
+                }
+                NavTab::Playlists => {
+                    if let Some(pid) = &self.selected_playlist {
+                        if let Some(pl) = self.saved.playlists.iter_mut().find(|p| p.id == *pid) {
+                            if i < pl.songs.len() {
+                                pl.songs.remove(i);
+                                self.persist();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn render_playlists(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Pal,
+        is_playing_audio: bool,
+        ctx: &egui::Context,
+    ) {
+        let lang = self.lang();
+
+        section(ui, pal, t(lang, "在线导入", "Online import"));
+        island_card(pal, 16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("").size(18.).color(pal.accent));
+                ui.label(
+                    RichText::new(t(lang, "导入网易云歌单", "Import from NetEase"))
+                        .size(15.)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(acc) = self.saved.account.clone() {
+                        if pill_button(ui, pal, t(lang, "退出登录", "Sign Out"), false).clicked()
+                        {
+                            self.saved.account = None;
+                            self.remote_playlists.clear();
+                            self.qr_open = false;
+                            self.persist();
+                        }
+                        if pill_button(
+                            ui,
+                            pal,
+                            if self.loading_remote_playlists {
+                                t(lang, "刷新中…", "Loading…")
+                            } else {
+                                t(lang, "刷新歌单", "Refresh")
+                            },
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.refresh_remote_playlists(ctx);
+                        }
+                        egui::Frame::new()
+                            .fill(pal.accent_soft)
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "●  {}",
+                                        acc.nickname.chars().take(10).collect::<String>()
+                                    ))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal.accent),
+                                );
+                            });
+                    } else if pill_button(ui, pal, t(lang, "扫码同步", "QR Sign In"), false)
+                        .clicked()
+                    {
+                        self.start_qr_login(ctx);
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            // Manual link/ID input row
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - if self.importing_playlist { 168. } else { 102. };
+                let edit = egui::Frame::new()
+                    .fill(pal.input)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [w - 24.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.playlist_input)
+                                .frame(false)
+                                .hint_text(t(
+                                    lang,
+                                    "粘贴歌单分享链接或输入歌单 ID",
+                                    "Paste a share link or playlist ID",
+                                )),
+                        )
+                    })
+                    .inner;
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let import_lbl = if let Some((done, total)) = self.import_progress {
+                    match lang {
+                        Lang::Zh => format!("导入中 {done}/{total}"),
+                        Lang::En => format!("{done}/{total}…"),
+                    }
+                } else if self.importing_playlist {
+                    t(lang, "导入中…", "Importing…").to_string()
+                } else {
+                    t(lang, "导入歌单", "Import").to_string()
+                };
+                let btn = ui
+                    .add_enabled_ui(
+                        !self.importing_playlist && !self.playlist_input.trim().is_empty(),
+                        |ui| pill_button(ui, pal, &import_lbl, true),
+                    )
+                    .inner
+                    .clicked();
+                if enter || btn {
+                    let raw = self.playlist_input.clone();
+                    self.import_playlist_id(raw, ctx);
+                }
+            });
+        });
+
+        // QR Code inline panel when active
+        if self.qr_open && self.saved.account.is_none() {
+            ui.add_space(10.0);
+            egui::Frame::new()
+                    .fill(pal.island_alt)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .stroke(Stroke::new(1.0_f32, pal.line))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = &self.qr_tex {
+                                ui.add(
+                                    egui::Image::new((tex.id(), Vec2::splat(138.0)))
+                                        .corner_radius(CornerRadius::same(10)),
+                                );
+                            } else {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(138.0), Sense::hover());
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(10), pal.track);
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "…",
+                                    FontId::proportional(24.0),
+                                    pal.dim,
+                                );
+                            }
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(&self.qr_status_text)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "若扫码提示 8821 风控，可直接粘贴浏览器 Cookie (MUSIC_U) 登录：",
+                                        "If QR shows 8821, paste browser Cookie (MUSIC_U) below:",
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.dim),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let edit = egui::Frame::new()
+                                        .fill(pal.input)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(10, 4))
+                                        .show(ui, |ui| {
+                                            ui.add_sized(
+                                                [(ui.available_width()-140.).clamp(100.,240.), 18.0],
+                                                egui::TextEdit::singleline(&mut self.cookie_input)
+                                                    .password(true)
+                                                    .frame(false)
+                                                    .hint_text("MUSIC_U=..."),
+                                            )
+                                        })
+                                        .inner;
+                                    let enter = edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        if self.logging_in_cookie {
+                                            t(lang, "验证中…", "Checking…")
+                                        } else {
+                                            t(lang, "Cookie 登录", "Sign In")
+                                        },
+                                        true,
+                                    )
+                                    .clicked()
+                                        || enter
+                                    {
+                                        self.start_cookie_login(ctx);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        t(lang, "刷新二维码", "Refresh QR"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_qr_login(ctx);
+                                    }
+                                    if pill_button(ui, pal, t(lang, "取消", "Cancel"), false)
+                                        .clicked()
+                                    {
+                                        self.qr_open = false;
+                                        self.qr_polling = false;
+                                    }
+                                });
+                            });
+                        });
+                    });
+        }
+
+        // Account playlists chips (one-click import)
+        if !self.remote_playlists.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(t(
+                    lang,
+                    "点击任意账号歌单即可一键导入：",
+                    "Click any account playlist to import:",
+                ))
+                .size(12.0)
+                .color(pal.dim),
+            );
+            ui.add_space(5.0);
+            let mut import_remote: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("remote_lists")
+                .max_height(100.)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for rp in &self.remote_playlists {
+                            let tag = if rp.subscribed { "☆" } else { "+" };
+                            let lbl = format!("{tag} {} ({})", rp.name, rp.track_count);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl).size(12.0).color(pal.text),
+                                    )
+                                    .fill(pal.input)
+                                    .stroke(Stroke::new(1.0_f32, pal.line))
+                                    .corner_radius(CornerRadius::same(12)),
+                                )
+                                .on_hover_text(t(lang, "点击导入此歌单", "Click to import"))
+                                .clicked()
+                            {
+                                import_remote = Some(rp.id.clone());
+                            }
+                        }
+                    });
+                });
+            if let Some(rid) = import_remote {
+                self.import_playlist_id(rid, ctx);
+            }
+        }
+
+        ui.add_space(16.0);
+
+        if self.saved.playlists.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(42.0);
+                ui.label(RichText::new("").size(36.).color(pal.accent));
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new(t(
+                        lang,
+                        "还没有歌单，粘贴链接即可导入",
+                        "No imported playlists yet",
+                    ))
+                    .size(15.0)
+                    .color(pal.dim),
+                );
+            });
+            return;
+        }
+
+        let mut delete_id: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            for pl in &self.saved.playlists {
+                let sel = self.selected_playlist.as_deref() == Some(pl.id.as_str());
+                let label = format!("{} ({})", pl.name, pl.songs.len());
+                if seg_pill(ui, pal, sel, &label).clicked() {
+                    self.selected_playlist = Some(pl.id.clone());
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        let sel_pl = self
+            .selected_playlist
+            .as_ref()
+            .and_then(|id| self.saved.playlists.iter().find(|p| p.id == *id))
+            .cloned();
+
+        if let Some(pl) = sel_pl {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&pl.name).size(16.0).strong().color(pal.text));
+                ui.label(
+                    RichText::new(match lang {
+                        Lang::Zh => format!("{} 首", pl.songs.len()),
+                        Lang::En => format!("{} tracks", pl.songs.len()),
+                    })
+                    .size(12.5)
+                    .color(pal.dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_button(ui, pal, t(lang, "删除", "Delete"), false).clicked() {
+                        delete_id = Some(pl.id.clone());
+                    }
+                    if pill_button(ui, pal, t(lang, "播放全部", "Play All"), true).clicked()
+                        && !pl.songs.is_empty()
+                    {
+                        self.play_from_list(&pl.songs, 0, ctx);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            self.render_song_table(ui, &pl.songs, true, pal, is_playing_audio, ctx);
+        }
+
+        if let Some(id) = delete_id {
+            self.saved.playlists.retain(|p| p.id != id);
+            self.selected_playlist = self.saved.playlists.first().map(|p| p.id.clone());
+            self.persist();
+        }
+    }
+
+    fn render_lyrics(&mut self, ui: &mut egui::Ui, snap: &crate::player::AudioSnapshot, pal: Pal) {
+        let lang = self.lang();
+        let Some(song) = self.current_song.clone() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(100.0);
+                ui.label(
+                    RichText::new("♪")
+                        .size(48.0)
+                        .color(pal.accent.linear_multiply(0.45)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(t(lang, "尚未播放歌曲", "Nothing playing yet"))
+                        .size(18.0)
+                        .color(pal.dim),
+                );
+            });
+            return;
+        };
+
+        ui.columns(2, |cols| {
+            cols[0].vertical_centered(|ui| {
+                ui.add_space(26.0);
+                let side = 246.0;
+                if let Some(tex) = &self.cover_tex {
+                    egui::Frame::new()
+                        .corner_radius(CornerRadius::same(22))
+                        .stroke(Stroke::new(1.0_f32, pal.line))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Image::new((tex.id(), Vec2::splat(side)))
+                                    .corner_radius(CornerRadius::same(22)),
+                            );
+                        });
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(22), pal.accent_soft);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "♪",
+                        FontId::proportional(76.0),
+                        pal.accent,
+                    );
+                }
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new(&song.title)
+                        .size(21.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(&song.artist).size(14.5).color(pal.dim));
+                if !song.album.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&song.album).size(12.5).color(pal.faint));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 160.0).max(0.0) * 0.5);
+                    badge(ui, song.platform);
+                    ui.label(RichText::new(&self.current_via).size(12.0).color(pal.dim));
+                });
+                ui.add_space(14.0);
+                let fl = self.saved.settings.show_floating_lyrics;
+                if pill_button(
+                    ui,
+                    pal,
+                    if fl {
+                        t(lang, "关闭桌面悬浮歌词", "Hide Floating Lyrics")
+                    } else {
+                        t(lang, "开启桌面悬浮歌词", "Show Floating Lyrics")
+                    },
+                    fl,
+                )
+                .clicked()
+                {
+                    self.saved.settings.show_floating_lyrics = !fl;
+                    self.persist();
+                }
+            });
+
+            let active_idx = self
+                .lyrics
+                .iter()
+                .rposition(|l| l.time_secs <= snap.position_secs + 0.25);
+
+            cols[1].vertical(|ui| {
+                if self.lyrics.is_empty() {
+                    ui.add_space(110.0);
+                    ui.label(
+                        RichText::new(t(lang, "暂无歌词", "No lyrics available"))
+                            .size(15.0)
+                            .color(pal.dim),
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(26.0);
+                        for (i, line) in self.lyrics.iter().enumerate() {
+                            let is_active = active_idx == Some(i);
+                            let rt = if is_active {
+                                RichText::new(&line.text)
+                                    .size(19.0)
+                                    .strong()
+                                    .color(pal.accent)
+                            } else {
+                                RichText::new(&line.text).size(14.5).color(pal.dim)
+                            };
+                            let resp = ui.add(egui::Button::new(rt).frame(false)).on_hover_text(t(
+                                lang,
+                                "点击跳转到此处",
+                                "Click to seek",
+                            ));
+                            if resp.clicked() {
+                                self.audio.seek(line.time_secs);
+                            }
+                            if self.saved.settings.translate && !line.translation.is_empty() {
+                                ui.label(RichText::new(&line.translation).size(13.).color(pal.dim));
+                            }
+                            if is_active && snap.is_playing {
+                                resp.scroll_to_me(Some(Align::Center));
+                            }
+                            ui.add_space(8.0);
+                        }
+                        ui.add_space(90.0);
+                    });
+            });
+        });
+    }
+
+    fn render_cache_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Pal,
+        is_playing_audio: bool,
+        ctx: &egui::Context,
+    ) {
+        let lang = self.lang();
+        let mut known = Vec::new();
+        known.extend(self.saved.history.iter().cloned());
+        known.extend(self.saved.favorites.iter().cloned());
+        known.extend(self.queue.iter().cloned());
+        for pl in &self.saved.playlists {
+            known.extend(pl.songs.iter().cloned());
+        }
+        let cached = storage::list_cached_songs(&known);
+
+        let before = self.saved.settings.cache_gb;
+        island_card(pal, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(lang, "缓存上限", "Cache limit"))
+                        .strong()
+                        .size(15.),
+                );
+                let gb = &mut self.saved.settings.cache_gb;
+                let label = |n: u32| {
+                    if n == 0 {
+                        t(lang, "不限", "Unlimited").to_string()
+                    } else {
+                        format!("{n} GB")
+                    }
+                };
+                egui::ComboBox::from_id_salt("capacity")
+                    .selected_text(label(*gb))
+                    .show_ui(ui, |ui| {
+                        for n in [1, 2, 3, 4, 5, 8, 10, 15, 20, 30, 50, 100, 200, 500, 0] {
+                            if ui.selectable_value(gb, n, label(n)).changed() && n > 0 {
+                                self.cache_input = n;
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        t(lang, "已用", "Used"),
+                        storage::format_bytes(self.cache_bytes)
+                    ))
+                    .color(pal.dim),
+                )
+                .on_hover_text(storage::cache_dir().display().to_string());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_button(ui, pal, t(lang, "清空缓存", "Clear Cache"), false).clicked()
+                    {
+                        self.audio.stop();
+                        storage::clear_audio_cache();
+                        self.cache_bytes = storage::cache_total_bytes();
+                        self.cover_tex = None;
+                        self.cover_key = None;
+                        self.status_msg = t(
+                            lang,
+                            "已清空本地音频和封面缓存",
+                            "Cleared cached audio and covers",
+                        )
+                        .to_string();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(lang, "自定义上限", "Custom limit"));
+                ui.add(
+                    egui::DragValue::new(&mut self.cache_input)
+                        .range(1..=u32::MAX)
+                        .suffix(" GB"),
+                );
+                if pill_button(ui, pal, t(lang, "应用", "Apply"), false).clicked() {
+                    self.saved.settings.cache_gb = self.cache_input;
+                }
+            });
+            ui.add_space(8.);
+        });
+        ui.add_space(10.);
+        let gb = self.saved.settings.cache_gb;
+        if before != gb {
+            self.persist();
+            self.cache_bytes = storage::maintain_cache(gb, self.current_song.as_ref());
+        }
+        if gb != 0 {
+            ui.add(
+                egui::ProgressBar::new(self.cache_bytes as f32 / (u64::from(gb) << 30) as f32)
+                    .desired_height(5.)
+                    .fill(pal.accent),
+            );
+            ui.label(
+                RichText::new(t(
+                    lang,
+                    "超限时优先清理最早写入的音频与封面，保留当前歌曲。",
+                    "Oldest audio and covers are removed first. Current track is kept.",
+                ))
+                .size(12.)
+                .color(pal.dim),
+            );
+            ui.add_space(6.);
+        }
+        let songs: Vec<Song> = cached.into_iter().map(|(s, _, _)| s).collect();
+        self.render_song_table(ui, &songs, false, pal, is_playing_audio, ctx);
+    }
+
+    fn render_eq(&mut self, ui: &mut egui::Ui, pal: Pal) {
+        let lang = self.lang();
+        let eq = &mut self.saved.settings.eq;
+        let before = *eq;
+        egui::ScrollArea::vertical()
+            .id_salt("eq_panel")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, pal, &mut eq.enabled);
+                    ui.label(t(lang, "启用均衡器", "Enable equalizer"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill_button(ui, pal, t(lang, "重置", "Reset"), false).clicked() {
+                            eq.bands = [0; 10];
+                            eq.preamp = 0;
+                        }
+                    });
+                });
+                ui.add_space(12.);
+                ui.horizontal_wrapped(|ui| {
+                    for (zh, en, bands) in [
+                        ("平直", "Flat", [0; 10]),
+                        ("流行", "Pop", [-1, 1, 2, 3, 3, 2, 1, 0, 1, 2]),
+                        ("摇滚", "Rock", [5, 4, 2, 0, -2, -1, 2, 4, 5, 4]),
+                        ("人声", "Vocal", [-3, -2, -1, 1, 3, 4, 3, 1, 0, -1]),
+                        ("古典", "Classical", [3, 2, 1, 0, -1, 0, 1, 2, 3, 3]),
+                        ("爵士", "Jazz", [3, 2, 1, 2, -1, -1, 0, 2, 3, 4]),
+                        ("低音增强", "Bass", [6, 5, 4, 2, 0, 0, 0, 0, 0, 0]),
+                    ] {
+                        if seg_pill(ui, pal, eq.bands == bands, t(lang, zh, en)).clicked() {
+                            eq.enabled = true;
+                            eq.bands = bands;
+                            eq.preamp = -bands.into_iter().max().unwrap();
+                        }
+                    }
+                });
+                ui.add_space(16.);
+                island_card(pal, 16).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+
+                    let (rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 244.), Sense::hover());
+                    let step = rect.width() / 10.;
+                    let mid = rect.center().y;
+                    let point = |i: usize, db: i8| {
+                        egui::pos2(rect.left() + (i as f32 + 0.5) * step, mid - db as f32 * 7.5)
+                    };
+                    let p = ui.painter().clone();
+                    for db in [-12, -6, 0, 6, 12] {
+                        p.line_segment(
+                            [point(0, db), point(9, db)],
+                            Stroke::new(1.0_f32, if db == 0 { pal.faint } else { pal.line }),
+                        );
+                    }
+                    let tint = if eq.enabled { pal.accent } else { pal.dim };
+                    let mut focus = None;
+                    for i in 0..10 {
+                        let zone =
+                            Rect::from_center_size(point(i, 0), Vec2::new(step * 0.84, 202.));
+                        let resp = ui
+                            .interact(zone, ui.id().with(("eq", i)), Sense::click_and_drag())
+                            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                        let gain = &mut eq.bands[i];
+                        if resp.hovered() || resp.dragged() {
+                            focus = Some(i);
+                        }
+                        if resp.clicked() || resp.dragged() {
+                            resp.request_focus();
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                *gain = ((mid - pos.y) / 7.5).round().clamp(-12., 12.) as i8;
+                                eq.enabled = true;
+                            }
+                        }
+                        if resp.double_clicked() {
+                            *gain = 0;
+                        }
+                        if resp.has_focus() {
+                            let delta = ui.input(|input| {
+                                input.key_pressed(egui::Key::ArrowUp) as i8
+                                    - input.key_pressed(egui::Key::ArrowDown) as i8
+                            });
+                            if delta != 0 {
+                                *gain = (*gain + delta).clamp(-12, 12);
+                                eq.enabled = true;
+                            }
+                        }
+                        let center = point(i, 0);
+                        p.rect_filled(
+                            Rect::from_center_size(center, Vec2::new(5., 184.)),
+                            3.,
+                            pal.track,
+                        );
+                        p.line_segment([center, point(i, *gain)], Stroke::new(4.0_f32, tint));
+                        p.text(
+                            egui::pos2(center.x, rect.top() + 10.),
+                            Align2::CENTER_CENTER,
+                            format!("{:+}", gain),
+                            FontId::proportional(14.),
+                            tint,
+                        );
+                        p.text(
+                            egui::pos2(center.x, rect.bottom() - 10.),
+                            Align2::CENTER_CENTER,
+                            [
+                                "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+                            ][i],
+                            FontId::proportional(13.),
+                            pal.text,
+                        );
+                    }
+                    let curve: Vec<_> = eq
+                        .bands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| point(i, *g))
+                        .collect();
+                    p.add(egui::Shape::line(curve.clone(), Stroke::new(2.0_f32, tint)));
+                    for (i, pos) in curve.into_iter().enumerate() {
+                        if focus == Some(i) {
+                            p.circle_filled(pos, 14., pal.accent_soft);
+                        }
+                        p.circle_filled(pos, 8., tint);
+                        p.circle_filled(pos, 4.5, Color32::WHITE);
+                    }
+                    ui.add_space(14.);
+                    ui.separator();
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        ui.label(t(lang, "前置增益", "Preamp"));
+                        ui.spacing_mut().slider_width = ui.available_width() * 0.52;
+                        if ui
+                            .add(egui::Slider::new(&mut eq.preamp, -12..=12).suffix(" dB"))
+                            .changed()
+                        {
+                            eq.enabled = true;
+                        }
+                    });
+                });
+                ui.add_space(10.);
+                ui.label(
+                    RichText::new(t(
+                        lang,
+                        "频率单位 Hz   ·   增益 ±12 dB   ·   若出现失真，请降低前置增益。",
+                        "Hz   ·   ±12 dB   ·   Lower the preamp if you hear distortion.",
+                    ))
+                    .size(12.)
+                    .color(pal.dim),
+                );
+            });
+        if before != *eq {
+            *self.audio.eq.lock().unwrap() = *eq;
+            self.persist();
+        }
+    }
+    fn render_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
+        let lang = self.lang();
+        let tr = |zh, en| t(lang, zh, en);
+        let mut tab = self.appearance_open as usize;
+        segments(
+            ui,
+            pal,
+            &mut tab,
+            &[tr("常规", "General"), tr("外观", "Appearance")],
+            82.,
+        );
+        self.appearance_open = tab == 1;
+        ui.add_space(12.);
+        egui::ScrollArea::vertical()
+            .id_salt(("settings", tab))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
+                if self.appearance_open {
+                    self.appearance_page(ui, pal, ctx);
+                    return;
+                }
+                section(ui, pal, tr("基本设置", "General"));
+                use crate::update::{self, Status};
+                let detail = match &self.update_status {
+                    Status::Idle => {
+                        tr("从 GitHub 检查稳定版本", "Check stable releases on GitHub").to_string()
+                    }
+                    Status::Checking => tr("正在连接 GitHub…", "Connecting to GitHub…").to_string(),
+                    Status::Current => tr("已是最新版本", "Up to date").to_string(),
+                    Status::Available(tag) => {
+                        format!("{} {tag}", tr("发现新版本", "Update available"))
+                    }
+                    Status::Unconfigured => tr(
+                        "尚未绑定 GitHub 发布仓库",
+                        "No release repository configured",
+                    )
+                    .to_string(),
+                    Status::NoRelease => {
+                        tr("暂未找到公开版本", "No public release found").to_string()
+                    }
+                    Status::Failed => {
+                        tr("检查失败，请稍后重试", "Check failed. Try again later.").to_string()
+                    }
+                };
+                setting_row(
+                    ui,
+                    pal,
+                    &format!("Rust Music  v{}", update::VERSION),
+                    &detail,
+                    |ui| {
+                        if let Status::Available(tag) = &self.update_status {
+                            if pill_button(ui, pal, tr("查看新版", "View release"), true).clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab(format!(
+                                    "{}/tag/{}",
+                                    update::releases(),
+                                    tag
+                                )));
+                            }
+                        }
+                        let busy = self.update_status == Status::Checking;
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pill_button(
+                                    ui,
+                                    pal,
+                                    if busy {
+                                        tr("检查中…", "Checking…")
+                                    } else {
+                                        tr("检查更新", "Check for updates")
+                                    },
+                                    !matches!(self.update_status, Status::Available(_)),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.update_status = Status::Checking;
+                            let tx = self.bg_tx.clone();
+                            let ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let result = update::check();
+                                let _ = tx.send(BgMsg::UpdateChecked(result));
+                                ctx.request_repaint();
+                            });
+                        }
+                    },
+                );
+
+                let mut language = (lang == Lang::En) as usize;
+                setting_row(ui, pal, tr("语言", "Language"), "", |ui| {
+                    segments(ui, pal, &mut language, &["简体中文", "English"], 89.)
+                });
+                let next = if language == 0 { Lang::Zh } else { Lang::En };
+                if next != lang {
+                    self.set_language(next);
+                }
+                let s = &mut self.saved.settings;
+                let mut dirty = false;
+                let values = [Quality::Q128k, Quality::Q320k, Quality::Flac];
+                let mut idx = values.iter().position(|v| *v == s.quality).unwrap_or(1);
+                setting_row(ui, pal, tr("默认音质", "Audio quality"), "", |ui| {
+                    segments(ui, pal, &mut idx, &values.map(|v| v.label(lang)), 89.)
+                });
+                if s.quality != values[idx] {
+                    s.quality = values[idx];
+                    dirty = true;
+                }
+                ui.add_space(10.);
+                section(ui, pal, tr("桌面歌词", "Desktop lyrics"));
+                dirty |= toggle_row(
+                    ui,
+                    pal,
+                    tr("显示悬浮歌词", "Show floating lyrics"),
+                    "",
+                    &mut s.show_floating_lyrics,
+                );
+                dirty |= toggle_row(
+                    ui,
+                    pal,
+                    tr("锁定歌词位置", "Lock position"),
+                    "",
+                    &mut s.floating_lyrics_locked,
+                );
+                dirty |= toggle_row(
+                    ui,
+                    pal,
+                    tr("显示译文", "Translation"),
+                    tr(
+                        "没有译文时预览下一句",
+                        "Preview the next line if unavailable",
+                    ),
+                    &mut s.translate,
+                );
+                for (label, size, color, range) in [
+                    (
+                        tr("原文字号与颜色", "Lyrics size and color"),
+                        &mut s.floating_lyrics_size,
+                        &mut s.color,
+                        16.0..=44.0,
+                    ),
+                    (
+                        tr("译文 / 下一句", "Translation / next line"),
+                        &mut s.sub_size,
+                        &mut s.sub_color,
+                        12.0..=36.0,
+                    ),
+                ] {
+                    setting_row(ui, pal, label, "", |ui| {
+                        dirty |= ui.color_edit_button_srgb(color).changed();
+                        ui.spacing_mut().slider_width = 158.;
+                        dirty |= ui
+                            .add(egui::Slider::new(size, range).integer().suffix(" px"))
+                            .changed();
+                    });
+                }
+                ui.add_space(10.);
+                section(ui, pal, "Windows");
+                if toggle_row(
+                    ui,
+                    pal,
+                    tr("登录 Windows 时启动", "Start when I sign in to Windows"),
+                    if self.startup_error {
+                        tr(
+                            "启动项更新失败，请检查权限",
+                            "Could not update startup entry",
+                        )
+                    } else {
+                        ""
+                    },
+                    &mut self.startup,
+                ) {
+                    self.startup_error = crate::appearance::set_startup(self.startup).is_err();
+                    self.startup = crate::appearance::startup_enabled();
+                }
+                dirty |= toggle_row(
+                    ui,
+                    pal,
+                    tr("关闭窗口时隐藏到托盘", "Minimize to tray on close"),
+                    "",
+                    &mut s.close_to_tray,
+                );
+                let count = self.hotkeys.active_count();
+                let info = match lang {
+                    Lang::Zh => format!("已注册 {count} 个快捷键"),
+                    Lang::En => format!("{count} shortcuts registered"),
+                };
+                if toggle_row(
+                    ui,
+                    pal,
+                    tr("全局快捷键", "Global hotkeys"),
+                    &info,
+                    &mut s.global_hotkeys,
+                ) {
+                    self.hotkeys.set_enabled(s.global_hotkeys);
+                    dirty = true;
+                }
+                if dirty {
+                    self.persist();
+                }
+                ui.label(
+                    RichText::new(tr(
+                        "Ctrl + Alt + P 播放 / 暂停    ← / → 切歌    L 桌面歌词    ↑ / ↓ 音量",
+                        "Ctrl + Alt + P Play / Pause    ← / → Track    L Lyrics    ↑ / ↓ Volume",
+                    ))
+                    .size(12.)
+                    .color(pal.dim),
+                );
+                if pill_button(ui, pal, tr("隐藏到托盘", "Hide to tray"), false).clicked() {
+                    self.hide_to_tray(ctx);
+                }
+                ui.add_space(10.);
+            });
+    }
+    fn appearance_page(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
+        let lang = self.lang();
+        let tr = |zh, en| t(lang, zh, en);
+        let s = &mut self.saved.settings;
+        let a = &mut s.appearance;
+        let before = a.clone();
+        let old_dark = s.dark_mode;
+        section(ui, pal, tr("玻璃效果", "Glass effect"));
+        let mut theme = if a.system { 2 } else { (!s.dark_mode) as usize };
+        setting_row(ui, pal, tr("主题", "Theme"), "", |ui| {
+            segments(
+                ui,
+                pal,
+                &mut theme,
+                &[
+                    tr("深色", "Dark"),
+                    tr("浅色", "Light"),
+                    tr("跟随系统", "System"),
+                ],
+                76.,
+            )
+        });
+        a.system = theme == 2;
+        if !a.system {
+            s.dark_mode = theme == 0;
+        }
+        let hint = match a.background {
+            0 if !self.surface.live => tr(
+                "系统未启用模糊，已回退到壁纸",
+                "Blur unavailable, using wallpaper",
+            ),
+            1 if self.surface.image.is_none() && !self.surface.loading => tr(
+                "未读取到壁纸，使用默认渐变",
+                "Wallpaper unavailable, using gradient",
+            ),
+            _ => tr(
+                "实时模糊后方内容，使用壁纸更省资源",
+                "Live blur uses more resources",
+            ),
+        };
+        setting_row(ui, pal, tr("背景", "Background"), hint, |ui| {
+            segments(
+                ui,
+                pal,
+                &mut a.background,
+                &[
+                    tr("实时", "Live"),
+                    tr("壁纸", "Wallpaper"),
+                    tr("纯色", "Solid"),
+                ],
+                if lang == Lang::Zh { 52. } else { 78. },
+            )
+        });
+        setting_row(
+            ui,
+            pal,
+            tr("着色强度", "Tint"),
+            tr("调整玻璃的颜色浓度", "Adjust background density"),
+            |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(220., 30.), Sense::click_and_drag());
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    a.tint =
+                        (((pos.x - rect.left()) / rect.width()).clamp(0., 1.) * 100.).round() as u8;
+                }
+                ui.painter().rect_filled(rect, 15., pal.input);
+                let mut fill = rect;
+                fill.set_width(rect.width() * a.tint.min(100) as f32 / 100.);
+                ui.painter().rect_filled(fill, 15., pal.accent);
+                resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text(format!("{}%", a.tint));
+            },
+        );
+        let desc = match a.accent {
+            0 => tr("自动从壁纸提取颜色", "Use wallpaper color"),
+            1 => tr("跟随 Windows 强调色", "Windows accent"),
+            _ => tr("自定义颜色", "Custom color"),
+        };
+        setting_row(ui, pal, tr("强调色", "Accent"), desc, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (i, c) in self.surface.colors.iter().copied().enumerate().rev() {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(27.), Sense::click());
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(match i {
+                        0 => tr("壁纸取色", "Wallpaper"),
+                        1 => "Windows",
+                        _ => tr("选择颜色", "Select color"),
+                    })
+                    .clicked()
+                {
+                    a.accent = i;
+                }
+                ui.painter().circle_filled(rect.center(), 10., c);
+                if i == a.accent {
+                    ui.painter()
+                        .circle_stroke(rect.center(), 13., Stroke::new(2.0_f32, pal.text));
+                }
+                if i < 2 {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        if i == 0 { "A" } else { "W" },
+                        FontId::proportional(11.),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        });
+        let font_hint = if self.font_error {
+            tr(
+                "未找到可用字体，已保留原字体",
+                "Font unavailable. Previous font kept.",
+            )
+        } else {
+            tr(
+                "输入已安装的字体名称，留空使用系统字体",
+                "Installed font name, blank for default",
+            )
+        };
+        setting_row(ui, pal, tr("字体", "Font"), font_hint, |ui| {
+            egui::Frame::new()
+                .fill(pal.input)
+                .corner_radius(12)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    let edit = ui.add_sized(
+                        [184., 20.],
+                        egui::TextEdit::singleline(&mut self.font_input)
+                            .frame(false)
+                            .hint_text("Segoe UI")
+                            .char_limit(64),
+                    );
+                    if edit.lost_focus() {
+                        let name = self.font_input.trim();
+                        self.font_error = !self.lazy_fonts.custom(ctx, name);
+                        if !self.font_error {
+                            a.font = name.to_string();
+                        }
+                    }
+                });
+        });
+        ui.add_space(9.);
+        section(ui, pal, tr("动画", "Animation"));
+        let mut style = a.smooth as usize;
+        setting_row(ui, pal, tr("风格", "Style"), "", |ui| {
+            segments(
+                ui,
+                pal,
+                &mut style,
+                &[tr("弹性", "Spring"), tr("平稳", "Smooth")],
+                66.,
+            )
+        });
+        a.smooth = style == 1;
+        setting_row(ui, pal, tr("速度", "Speed"), "", |ui| {
+            segments(
+                ui,
+                pal,
+                &mut a.speed,
+                &[tr("舒缓", "Slow"), tr("标准", "Normal"), tr("快速", "Fast")],
+                66.,
+            )
+        });
+        toggle_row(
+            ui,
+            pal,
+            tr("滚动显示长标题", "Scroll long song titles"),
+            "",
+            &mut a.marquee,
+        );
+        ui.add_space(6.);
+        if pill_button(ui, pal, tr("恢复默认外观", "Reset appearance"), false).clicked() {
+            *a = Default::default();
+            s.dark_mode = false;
+            self.font_input.clear();
+            self.font_error = false;
+            self.lazy_fonts.custom(ctx, "");
+        }
+        if *a != before || s.dark_mode != old_dark {
+            self.persist();
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn section(ui: &mut egui::Ui, pal: Pal, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(4.);
+        ui.label(RichText::new(text).size(13.).strong().color(pal.dim));
+    });
+}
+fn setting_row(
+    ui: &mut egui::Ui,
+    pal: Pal,
+    label: &str,
+    detail: &str,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    let h = if detail.is_empty() { 44. } else { 56. };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    ui.painter().rect_filled(rect, 14., pal.island_alt);
+    let pos = rect.left_center() + Vec2::new(16., 0.);
+    ui.painter().text(
+        pos - Vec2::new(0., if detail.is_empty() { 0. } else { 9. }),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        pal.text,
+    );
+    if !detail.is_empty() {
+        ui.painter().text(
+            pos + Vec2::new(0., 10.),
+            Align2::LEFT_CENTER,
+            detail,
+            FontId::proportional(11.5),
+            pal.faint,
+        );
+    }
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(label)
+            .max_rect(rect.shrink2(Vec2::new(16., 4.)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    control(&mut child);
+}
+fn segments(ui: &mut egui::Ui, pal: Pal, selected: &mut usize, labels: &[&str], w: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(w * labels.len() as f32 + 6., 34.), Sense::hover());
+    ui.painter().rect_filled(rect, 13., pal.input);
+    for (i, label) in labels.iter().enumerate() {
+        let btn = Rect::from_min_size(
+            rect.min + Vec2::new(3. + i as f32 * w, 3.),
+            Vec2::new(w, 28.),
+        );
+        let resp = ui
+            .interact(btn, ui.id().with(("option", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            *selected = i;
+        }
+        if *selected == i || resp.hovered() {
+            ui.painter().rect_filled(
+                btn,
+                10.,
+                if *selected == i {
+                    pal.island
+                } else {
+                    pal.row_hover
+                },
+            );
+        }
+        ui.painter().text(
+            btn.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(13.),
+            if *selected == i { pal.text } else { pal.dim },
+        );
+    }
+}
+fn toggle_row(ui: &mut egui::Ui, pal: Pal, label: &str, detail: &str, value: &mut bool) -> bool {
+    let old = *value;
+    setting_row(ui, pal, label, detail, |ui| switch(ui, pal, value));
+    old != *value
+}
+fn switch(ui: &mut egui::Ui, pal: Pal, value: &mut bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42., 24.), Sense::click());
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        *value = !*value;
+    }
+    let x = ui.ctx().animate_bool_with_time_and_easing(
+        ui.id().with("switch"),
+        *value,
+        ui.style().animation_time,
+        if ui.data(|d| {
+            d.get_temp::<bool>(egui::Id::new("motion_smooth"))
+                .unwrap_or(false)
+        }) {
+            smooth
+        } else {
+            spring
+        },
+    );
+    ui.painter()
+        .rect_filled(rect, 12., if *value { pal.accent } else { pal.track });
+    ui.painter().circle_filled(
+        rect.left_center() + Vec2::new(12. + 18. * x, 0.),
+        9.,
+        Color32::WHITE,
+    );
+}
+fn smooth(x: f32) -> f32 {
+    x * x * (3. - 2. * x)
+}
+fn spring(x: f32) -> f32 {
+    1. + 2.7 * (x - 1.).powi(3) + 1.7 * (x - 1.).powi(2)
+}
+fn resize_edges(ui: &mut egui::Ui, rect: Rect) {
+    use egui::{CursorIcon::*, ResizeDirection::*};
+    let Some(pos) = ui.ctx().pointer_hover_pos() else {
+        return;
+    };
+    let dx = if pos.x < rect.left() + 5. {
+        -1
+    } else if pos.x > rect.right() - 5. {
+        1
+    } else {
+        0
+    };
+    let dy = if pos.y < rect.top() + 5. {
+        -1
+    } else if pos.y > rect.bottom() - 5. {
+        1
+    } else {
+        0
+    };
+    let (edge, cursor) = match (dx, dy) {
+        (-1, -1) => (NorthWest, ResizeNwSe),
+        (1, 1) => (SouthEast, ResizeNwSe),
+        (1, -1) => (NorthEast, ResizeNeSw),
+        (-1, 1) => (SouthWest, ResizeNeSw),
+        (0, -1) => (North, ResizeVertical),
+        (0, 1) => (South, ResizeVertical),
+        (-1, 0) => (West, ResizeHorizontal),
+        (1, 0) => (East, ResizeHorizontal),
+        _ => return,
+    };
+    ui.ctx().set_cursor_icon(cursor);
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::BeginResize(edge));
+    }
+}
+fn song_title(ui: &mut egui::Ui, title: &str, pal: Pal, scroll: bool, speed: usize) {
+    let font = FontId::proportional(13.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font, pal.text);
+    let width = ui.available_width();
+    if !scroll || galley.size().x <= width {
+        ui.add(egui::Label::new(RichText::new(title).size(13.5).color(pal.text)).truncate());
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, galley.size().y), Sense::hover());
+    let length = galley.size().x + 36.;
+    let time = ui.input(|i| i.time);
+    let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(ui.id().with(title), || time));
+    let x =
+        (((time - start) as f32 * [28., 45., 68.][speed.min(2)]) % (length + 48.) - 48.).max(0.);
+    let painter = ui.painter_at(rect);
+    for offset in [-x, length - x] {
+        painter.galley(rect.min + Vec2::new(offset, 0.), galley.clone(), pal.text);
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(25));
+}
+
+impl eframe::App for MusicApp {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.smtc.is_none() {
+            self.smtc = Some(SmtcController::new(frame, self.smtc_tx.clone()));
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.saved.settings.close_to_tray
+            && !self.force_quit
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
+
+        self.poll_background(ctx);
+        self.poll_qr(ctx);
+        self.poll_smtc(ctx);
+        self.poll_tray_and_hotkeys(ctx);
+
+        let snap = self.audio.snapshot();
+        if snap.finished {
+            self.audio.clear_finished();
+            self.play_next(false, ctx);
+        }
+        self.sync_smtc(&snap);
+
+        if self.last_cache_check.elapsed().as_secs() >= 15 {
+            self.cache_bytes =
+                storage::maintain_cache(self.saved.settings.cache_gb, self.current_song.as_ref());
+            self.last_cache_check = Instant::now();
+        }
+
+        self.sync_native_lyrics(ctx, &snap);
+        self.lazy_fonts.ensure_for_text(ctx, &self.search_input);
+
+        let lang = self.lang();
+        let a = &self.saved.settings.appearance;
+        let dark = if a.system {
+            ctx.system_theme()
+                .map_or(self.saved.settings.dark_mode, |theme| {
+                    theme == egui::Theme::Dark
+                })
+        } else {
+            self.saved.settings.dark_mode
+        };
+        self.surface.update(ctx, frame, a.background);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("motion_smooth"), a.smooth));
+        let mut pal = palette(dark);
+        let accent = self.surface.colors[a.accent.min(9)];
+        let accent = if a.accent == 0 {
+            accent.lerp_to_gamma(pal.accent, 0.54)
+        } else {
+            accent
+        };
+        pal.accent = if dark {
+            accent.lerp_to_gamma(Color32::WHITE, 0.25)
+        } else {
+            accent
+        };
+        if self.chrome_dark_synced != Some(dark) {
+            apply_theme(ctx, dark);
+        }
+        if (ctx.style().animation_time - a.duration()).abs() > 0.001 {
+            ctx.style_mut(|style| style.animation_time = a.duration());
+        }
+
+        // Sync native Win10/Win11 titlebar theme & Win11 rounded corners
+        if self.chrome_dark_synced != Some(dark) {
+            if win_platform::apply_main_window_chrome("Rust Music", dark) {
+                self.chrome_dark_synced = Some(dark);
+            }
+        }
+
+        // The header, navigation and content share one continuous backdrop.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let outer = ui.max_rect();
+                // Minimized Windows viewports can briefly report a zero-sized client area.
+                if outer.width() < 480. || outer.height() < 280. {
+                    return;
+                }
+                let a = &self.saved.settings.appearance;
+                let strength = a.tint.min(100) as f32 / 100.;
+                let bg = if dark {
+                    Color32::from_rgb(34, 35, 42)
+                } else {
+                    Color32::from_rgb(230, 230, 237)
+                };
+                if self.surface.live {
+                    ui.painter()
+                        .rect_filled(outer, 0., bg.gamma_multiply(0.55 + strength * 0.44));
+                } else if a.background == 2 {
+                    ui.painter()
+                        .rect_filled(outer, 0., pal.canvas.lerp_to_gamma(bg, strength));
+                } else {
+                    ui.painter().rect_filled(outer, 0., pal.canvas);
+                    if let Some(tex) = &self.surface.image {
+                        ui.painter().image(
+                            tex.id(),
+                            outer,
+                            Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                            Color32::WHITE.gamma_multiply(0.13 - 0.10 * strength),
+                        );
+                    }
+                    let mut mesh = egui::Mesh::default();
+                    for (pos, color) in [
+                        (outer.left_top(), bg),
+                        (outer.right_top(), bg),
+                        (outer.right_bottom(), pal.accent_soft),
+                        (outer.left_bottom(), pal.accent_soft),
+                    ] {
+                        mesh.colored_vertex(pos, color.gamma_multiply(0.15 + strength * 0.35));
+                    }
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    ui.painter().add(mesh);
+                }
+                let divider = outer.left() + 210.;
+                let dock_rect = Rect::from_min_max(
+                    egui::pos2(outer.left() + 10., outer.bottom() - 82.),
+                    outer.max - Vec2::splat(10.),
+                );
+                let side_rect = Rect::from_min_max(
+                    outer.min + Vec2::new(6., 59.),
+                    egui::pos2(divider - 12., dock_rect.top() - 6.),
+                );
+                let main_rect = Rect::from_min_max(
+                    outer.min + Vec2::new(235., 60.),
+                    egui::pos2(outer.right() - 19., dock_rect.top() - 12.),
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(divider, outer.top() + 7.),
+                        egui::pos2(divider, dock_rect.top() - 10.),
+                    ],
+                    Stroke::new(1.0_f32, pal.line),
+                );
+                let header = Rect::from_min_size(
+                    outer.min + Vec2::new(5., 5.),
+                    Vec2::new(outer.width() - 145., 47.),
+                );
+                let drag =
+                    ui.interact(header, ui.id().with("drag_window"), Sense::click_and_drag());
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                for (i, icon) in ["", if maximized { "" } else { "" }, ""]
+                    .iter()
+                    .enumerate()
+                {
+                    let center =
+                        egui::pos2(outer.right() - 32. - 40. * i as f32, outer.top() + 28.);
+                    let rect = Rect::from_center_size(center, Vec2::new(38., 32.));
+                    let resp = ui.interact(rect, ui.id().with(("chrome", i)), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            9.,
+                            if i == 0 {
+                                Color32::from_rgb(209, 63, 75)
+                            } else {
+                                pal.row_hover
+                            },
+                        );
+                    }
+                    ui.painter().text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        *icon,
+                        FontId::proportional(11.),
+                        if resp.hovered() && i == 0 {
+                            Color32::WHITE
+                        } else {
+                            pal.dim
+                        },
+                    );
+                    if resp.clicked() {
+                        ctx.send_viewport_cmd(match i {
+                            0 => ViewportCommand::Close,
+                            1 => ViewportCommand::Maximized(!maximized),
+                            _ => ViewportCommand::Minimized(true),
+                        });
+                    }
+                }
+                if !maximized {
+                    resize_edges(ui, outer);
+                }
+                let logo_rect =
+                    Rect::from_min_size(outer.min + Vec2::new(12., 13.), Vec2::splat(30.));
+                ui.painter().image(
+                    self.brand_logo.id(),
+                    logo_rect,
+                    Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                ui.painter().text(
+                    outer.min + Vec2::new(51., 28.),
+                    Align2::LEFT_CENTER,
+                    "Rust Music",
+                    FontId::proportional(15.5),
+                    pal.text,
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(side_rect)
+                        .layout(Layout::top_down(Align::LEFT)),
+                    |ui| {
+                        let items = [
+                            (NavTab::Search, "", "聚合搜索", "Search"),
+                            (NavTab::Lyrics, "", "同步歌词", "Lyrics"),
+                            (NavTab::Playlists, "", "我的歌单", "Playlists"),
+                            (NavTab::Queue, "", "播放队列", "Queue"),
+                            (NavTab::Favorites, "", "我的收藏", "Favorites"),
+                            (NavTab::History, "", "最近播放", "History"),
+                            (NavTab::Equalizer, "", "均衡器", "Equalizer"),
+                            (NavTab::Cache, "", "本地缓存", "Cache"),
+                            (NavTab::Settings, "", "设置", "Settings"),
+                        ];
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        let row = (ui.available_height() / items.len() as f32 - 4.).clamp(1., 36.);
+                        for (i, (tab, icon, zh, en)) in items.into_iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row),
+                                Sense::click(),
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.nav = tab;
+                            }
+                            let active = self.nav == tab;
+                            let id = ui.id().with(("nav", i));
+                            let x = ctx.animate_bool_with_time_and_easing(
+                                id,
+                                active,
+                                a.duration(),
+                                if a.smooth { smooth } else { spring },
+                            );
+                            if active {
+                                ui.painter().text(
+                                    outer.min + Vec2::new(235., 28.),
+                                    Align2::LEFT_CENTER,
+                                    t(lang, zh, en),
+                                    FontId::proportional(20.),
+                                    pal.text,
+                                );
+                            }
+                            let highlight = rect.shrink2(Vec2::new(3. * (1. - x), 0.));
+                            if x > 0.001 {
+                                ui.painter().rect_stroke(
+                                    highlight,
+                                    11.,
+                                    Stroke::new(2.0_f32, pal.accent.gamma_multiply(x.min(1.))),
+                                    StrokeKind::Inside,
+                                );
+                            } else if ui.rect_contains_pointer(rect) {
+                                ui.painter().rect_filled(rect, 11., pal.row_hover);
+                            }
+                            ui.painter().text(
+                                rect.left_center() + Vec2::new(19., 0.),
+                                Align2::CENTER_CENTER,
+                                icon,
+                                FontId::proportional(15.),
+                                if active { pal.accent } else { pal.dim },
+                            );
+                            ui.painter().text(
+                                rect.left_center() + Vec2::new(39., 0.),
+                                Align2::LEFT_CENTER,
+                                t(lang, zh, en),
+                                FontId::proportional(13.5),
+                                pal.text,
+                            );
+                        }
+                    },
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(main_rect)
+                        .layout(Layout::top_down(Align::LEFT)),
+                    |ui| {
+                        ui.set_clip_rect(main_rect.expand(2.));
+                        if self.nav == NavTab::Search {
+                            ui.horizontal(|ui| {
+                                let input_w = (ui.available_width() - 97.).max(120.);
+
+                                let edit = egui::Frame::new()
+                                    .fill(pal.island_alt)
+                                    .corner_radius(CornerRadius::same(16))
+                                    .inner_margin(Margin::symmetric(12, 6))
+                                    .show(ui, |ui| {
+                                        ui.add_sized(
+                                            [input_w - 24.0, 20.0],
+                                            egui::TextEdit::singleline(&mut self.search_input)
+                                                .frame(false)
+                                                .hint_text(t(
+                                                    lang,
+                                                    "搜索歌曲、歌手或专辑",
+                                                    "Search music",
+                                                )),
+                                        )
+                                    })
+                                    .inner;
+                                let enter = edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.add_space(6.0);
+                                if pill_button(
+                                    ui,
+                                    pal,
+                                    if self.searching {
+                                        t(lang, "…", "…")
+                                    } else {
+                                        t(lang, "搜索", "Search")
+                                    },
+                                    true,
+                                )
+                                .clicked()
+                                    || enter
+                                {
+                                    self.start_search(ctx);
+                                }
+                            });
+                            ui.add_space(8.);
+                            ui.horizontal_wrapped(|ui| {
+                                // Segmented source filter pills
+                                for f in [
+                                    SearchFilter::All,
+                                    SearchFilter::Kuwo,
+                                    SearchFilter::QQ,
+                                    SearchFilter::Netease,
+                                ] {
+                                    let selected = self.search_filter == f;
+                                    if seg_pill(ui, pal, selected, f.label(lang)).clicked() {
+                                        self.search_filter = f;
+                                        if !self.search_input.trim().is_empty() {
+                                            self.start_search(ctx);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(12.);
+                        }
+                        if let Some(err) = self.error_msg.clone().or_else(|| snap.error.clone()) {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(235, 87, 87, 30))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("⚠  {err}"))
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(235, 95, 95)),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                        } else if self.nav == NavTab::Search && !self.search_results.is_empty()
+                            || self.importing_playlist
+                        {
+                            ui.label(RichText::new(&self.status_msg).size(12.0).color(pal.dim));
+                            ui.add_space(6.0);
+                        }
+
+                        match self.nav {
+                            NavTab::Search => {
+                                let list = self.search_results.clone();
+                                self.render_song_table(ui, &list, false, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::Lyrics => {
+                                self.render_lyrics(ui, &snap, pal);
+                            }
+                            NavTab::Playlists => {
+                                self.render_playlists(ui, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::Queue => {
+                                let list = self.queue.clone();
+                                self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::Favorites => {
+                                let list = self.saved.favorites.clone();
+                                self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::History => {
+                                let list = self.saved.history.clone();
+                                self.render_song_table(ui, &list, true, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::Cache => {
+                                self.render_cache_view(ui, pal, snap.is_playing, ctx);
+                            }
+                            NavTab::Equalizer => self.render_eq(ui, pal),
+                            NavTab::Settings => {
+                                self.render_settings(ui, pal, ctx);
+                            }
+                        }
+                    },
+                );
+
+                // ── Bottom Floating Pill Dock (Smooth-inspired) ──
+                paint_island(ui, dock_rect, pal, 16);
+                let inner_dock = dock_rect.shrink2(Vec2::new(16.0, 9.0));
+                let left_w = 270.0_f32;
+                let right_w = 196.0_f32;
+                let center_x = inner_dock.min.x + left_w + 10.0;
+                let right_x = (inner_dock.max.x - right_w).max(center_x + 220.0);
+                let left_rect = Rect::from_min_max(
+                    inner_dock.min,
+                    egui::pos2(inner_dock.min.x + left_w, inner_dock.max.y),
+                );
+                let center_rect = Rect::from_min_max(
+                    egui::pos2(center_x, inner_dock.min.y),
+                    egui::pos2(right_x - 10.0, inner_dock.max.y),
+                );
+                let right_rect =
+                    Rect::from_min_max(egui::pos2(right_x, inner_dock.min.y), inner_dock.max);
+
+                // Left: Cover + Track + Wave
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        let side = 50.0;
+                        if let Some(tex) = &self.cover_tex {
+                            if ui
+                                .add(
+                                    egui::Image::new((tex.id(), Vec2::splat(side)))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text(t(lang, "查看歌词", "Lyrics"))
+                                .clicked()
+                            {
+                                self.nav = NavTab::Lyrics;
+                            }
+                        } else {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(12), pal.accent_soft);
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                "♪",
+                                FontId::proportional(24.0),
+                                pal.accent,
+                            );
+                            if resp.clicked() {
+                                self.nav = NavTab::Lyrics;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(left_w - side - 16.0);
+                            if let Some(song) = &self.current_song {
+                                song_title(
+                                    ui,
+                                    &song.title,
+                                    pal,
+                                    self.saved.settings.appearance.marquee,
+                                    self.saved.settings.appearance.speed,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&song.artist).size(12.0).color(pal.dim),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.horizontal(|ui| {
+                                    badge(ui, song.platform);
+                                    if snap.is_playing {
+                                        self.draw_wave(ui, true, pal.accent, Vec2::new(16.0, 11.0));
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.current_via)
+                                                .size(11.0)
+                                                .color(pal.faint),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            } else {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(t(lang, "准备就绪", "Ready"))
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "双击任意歌曲开始播放",
+                                        "Double-click a track to play",
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.dim),
+                                );
+                            }
+                        });
+                    },
+                );
+
+                // Center: Transport + Sleek Seek Capsule
+                let center_w = center_rect.width().max(120.0);
+                let top_c = Rect::from_min_max(
+                    center_rect.min,
+                    egui::pos2(center_rect.max.x, center_rect.min.y + 34.0),
+                );
+                let bot_c = Rect::from_min_max(
+                    egui::pos2(center_rect.min.x, center_rect.min.y + 36.0),
+                    center_rect.max,
+                );
+
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(top_c)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        let pad = ((center_w - 156.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if ui
+                            .add_sized(
+                                [32.0, 28.0],
+                                egui::Button::new(RichText::new("⏮").size(14.0).color(pal.text))
+                                    .frame(false),
+                            )
+                            .on_hover_text(t(lang, "上一首", "Previous"))
+                            .clicked()
+                        {
+                            self.play_prev(ctx);
+                        }
+                        let play_lbl = if self.loading_audio {
+                            "…"
+                        } else if snap.is_playing {
+                            "⏸"
+                        } else {
+                            "▶"
+                        };
+                        if ui
+                            .add_sized(
+                                [38.0, 32.0],
+                                egui::Button::new(
+                                    RichText::new(play_lbl)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.accent)
+                                .corner_radius(CornerRadius::same(16)),
+                            )
+                            .on_hover_text(t(lang, "播放 / 暂停", "Play / Pause"))
+                            .clicked()
+                        {
+                            self.toggle_play_pause(ctx);
+                        }
+                        if ui
+                            .add_sized(
+                                [32.0, 28.0],
+                                egui::Button::new(RichText::new("⏭").size(14.0).color(pal.text))
+                                    .frame(false),
+                            )
+                            .on_hover_text(t(lang, "下一首", "Next"))
+                            .clicked()
+                        {
+                            self.play_next(true, ctx);
+                        }
+                        if ui
+                            .add_sized(
+                                [28.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(match self.saved.settings.play_mode {
+                                        PlayMode::ListLoop => "↻",
+                                        PlayMode::SingleLoop => "①",
+                                        PlayMode::Shuffle => "⇄",
+                                    })
+                                    .color(pal.dim),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(self.saved.settings.play_mode.label(lang))
+                            .clicked()
+                        {
+                            self.saved.settings.play_mode = self.saved.settings.play_mode.next();
+                            self.persist();
+                        }
+                    },
+                );
+
+                let total = if snap.duration_secs > 0.0 {
+                    snap.duration_secs
+                } else {
+                    self.current_song
+                        .as_ref()
+                        .map(|s| s.duration_secs as f64)
+                        .unwrap_or(0.0)
+                };
+                let mut pos = self.seeking_pos.unwrap_or(snap.position_secs);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(bot_c)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.label(
+                            RichText::new(fmt_secs(pos))
+                                .size(11.0)
+                                .monospace()
+                                .color(pal.faint),
+                        );
+                        let slider_w = (center_w - 94.0).max(80.0);
+                        ui.spacing_mut().slider_width = slider_w;
+                        let r = custom_progress_bar(ui, &mut pos, total.max(1.0), pal);
+                        if r.dragged() {
+                            self.seeking_pos = Some(pos);
+                        }
+                        if r.drag_stopped() {
+                            self.audio.seek(pos);
+                            self.seeking_pos = None;
+                        } else if r.clicked() {
+                            self.audio.seek(pos);
+                        }
+                        ui.label(
+                            RichText::new(fmt_secs(total))
+                                .size(11.0)
+                                .monospace()
+                                .color(pal.faint),
+                        );
+                    },
+                );
+
+                // Right: Lyrics / Float / Volume
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        let mut vol = self.saved.settings.volume;
+                        ui.spacing_mut().slider_width = 76.0;
+                        if ui
+                            .add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
+                            .changed()
+                        {
+                            self.saved.settings.volume = vol;
+                            self.audio.set_volume(vol);
+                            self.persist();
+                        }
+                        ui.label(
+                            RichText::new(if vol <= 0.01 { "🔇" } else { "🔊" }).color(pal.dim),
+                        );
+                        if seg_pill(
+                            ui,
+                            pal,
+                            self.saved.settings.show_floating_lyrics,
+                            t(lang, "桌", "Float"),
+                        )
+                        .on_hover_text(t(lang, "桌面悬浮歌词", "Floating Lyrics"))
+                        .clicked()
+                        {
+                            self.saved.settings.show_floating_lyrics =
+                                !self.saved.settings.show_floating_lyrics;
+                            self.persist();
+                        }
+                        if seg_pill(ui, pal, self.nav == NavTab::Lyrics, t(lang, "词", "Lyr"))
+                            .on_hover_text(t(lang, "歌词视图", "Lyrics View"))
+                            .clicked()
+                        {
+                            self.nav = if self.nav == NavTab::Lyrics {
+                                NavTab::Search
+                            } else {
+                                NavTab::Lyrics
+                            };
+                        }
+                    },
+                );
+            });
+
+        let interval = if snap.is_playing
+            || self.loading_audio
+            || self.searching
+            || self.importing_playlist
+            || self.saved.settings.show_floating_lyrics
+            || self.qr_polling
+        {
+            Duration::from_millis(80)
+        } else if self.hidden_to_tray || self.saved.settings.global_hotkeys || self.tray.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        ctx.request_repaint_after(interval);
+    }
+}
+
+fn paint_island(ui: &egui::Ui, rect: Rect, pal: Pal, radius: u8) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius), pal.island_alt);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, pal.line),
+        StrokeKind::Inside,
+    );
+}
+
+fn island_card(pal: Pal, radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(pal.island_alt)
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(Margin::same(14))
+        .stroke(Stroke::new(1.0_f32, pal.line))
+}
+
+fn pill_button(ui: &mut egui::Ui, pal: Pal, label: &str, primary: bool) -> egui::Response {
+    let fill = if primary { pal.accent } else { pal.input };
+    let text_col = if primary && pal.canvas.r() < 100 {
+        Color32::from_rgb(10, 18, 39)
+    } else if primary {
+        Color32::WHITE
+    } else {
+        pal.text
+    };
+    let prev = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = Vec2::new(14.0, 5.0);
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(text_col))
+            .fill(fill)
+            .stroke(if primary {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0_f32, pal.line)
+            })
+            .corner_radius(CornerRadius::same(14))
+            .min_size(Vec2::new(36.0, 28.0)),
+    );
+    ui.spacing_mut().button_padding = prev;
+    resp
+}
+
+fn seg_pill(ui: &mut egui::Ui, pal: Pal, active: bool, label: &str) -> egui::Response {
+    let prev = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).strong().color(if active {
+            pal.accent
+        } else {
+            pal.dim
+        }))
+        .fill(if active {
+            pal.accent_soft
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(CornerRadius::same(12)),
+    );
+    ui.spacing_mut().button_padding = prev;
+    resp
+}
+
+fn custom_progress_bar(ui: &mut egui::Ui, value: &mut f64, max: f64, pal: Pal) -> egui::Response {
+    let width = ui.spacing().slider_width;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::click_and_drag());
+    let frac = (*value / max.max(1.0)).clamp(0.0, 1.0) as f32;
+    if (resp.clicked() || resp.dragged()) && rect.width() > 0.0 {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let f = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) as f64;
+            *value = f * max;
+        }
+    }
+    let bar_h = if resp.hovered() || resp.dragged() {
+        6.0
+    } else {
+        4.0
+    };
+    let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), bar_h));
+    ui.painter()
+        .rect_filled(bar_rect, CornerRadius::same(3), pal.track);
+    let fill_w = (bar_rect.width() * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
+    let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_h));
+    ui.painter()
+        .rect_filled(fill_rect, CornerRadius::same(3), pal.accent);
+    if resp.hovered() || resp.dragged() || frac > 0.0 {
+        let kx = bar_rect.min.x + bar_rect.width() * frac;
+        let kr = if resp.hovered() || resp.dragged() {
+            6.0
+        } else {
+            4.5
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(kx, bar_rect.center().y), kr, pal.accent);
+    }
+    resp
+}
+
+struct LazyFonts {
+    defs: egui::FontDefinitions,
+    jp_loaded: bool,
+    kr_loaded: bool,
+    order: Vec<String>,
+}
+
+impl LazyFonts {
+    fn new() -> Self {
+        Self {
+            defs: egui::FontDefinitions::default(),
+            jp_loaded: false,
+            kr_loaded: false,
+            order: Vec::new(),
+        }
+    }
+
+    fn push_file(&mut self, key: &str, path: &str) -> bool {
+        if let Ok(bytes) = std::fs::read(path) {
+            self.defs
+                .font_data
+                .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
+            self.order.push(key.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn custom(&mut self, ctx: &egui::Context, name: &str) -> bool {
+        let bytes = if name.is_empty() {
+            None
+        } else {
+            let Some(bytes) = crate::appearance::font(name) else {
+                return false;
+            };
+            Some(bytes)
+        };
+        self.order.retain(|k| k != "user");
+        self.defs.font_data.remove("user");
+        if let Some(data) = bytes {
+            self.defs
+                .font_data
+                .insert("user".into(), egui::FontData::from_owned(data).into());
+            self.order.insert(0, "user".into());
+        }
+        self.rebuild(ctx);
+        true
+    }
+    fn rebuild(&self, ctx: &egui::Context) {
+        let mut defs = self.defs.clone();
+        if !self.order.is_empty() {
+            let prop = defs
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default();
+            for key in self.order.iter().rev() {
+                prop.insert(0, key.clone());
+            }
+            let mono = defs
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default();
+            for key in &self.order {
+                mono.push(key.clone());
+            }
+        }
+        ctx.set_fonts(defs);
+    }
+
+    /// Startup base set: Simplified Chinese + accented Latin (Spanish/Portuguese/etc.) + symbols.
+    /// Heavy Japanese (~13 MB) and Korean (~13 MB) fonts are loaded lazily only when encountered!
+    fn init_base(&mut self, ctx: &egui::Context) {
+        self.push_file("icons", r"C:\Windows\Fonts\segmdl2.ttf");
+        self.push_file("cjk_sc", r"C:\Windows\Fonts\msyh.ttc");
+        self.push_file("latin_ext", r"C:\Windows\Fonts\segoeui.ttf");
+        self.push_file("symbols", r"C:\Windows\Fonts\seguisym.ttf");
+        self.rebuild(ctx);
+    }
+
+    fn ensure_for_text(&mut self, ctx: &egui::Context, text: &str) {
+        if self.jp_loaded && self.kr_loaded {
+            return;
+        }
+        let mut need_jp = false;
+        let mut need_kr = false;
+        for ch in text.chars() {
+            let c = ch as u32;
+            if !self.jp_loaded && ((0x3040..=0x30FF).contains(&c) || (0x31F0..=0x31FF).contains(&c))
+            {
+                need_jp = true;
+            }
+            if !self.kr_loaded
+                && ((0xAC00..=0xD7AF).contains(&c)
+                    || (0x1100..=0x11FF).contains(&c)
+                    || (0x3130..=0x318F).contains(&c))
+            {
+                need_kr = true;
+            }
+            if (need_jp || self.jp_loaded) && (need_kr || self.kr_loaded) {
+                break;
+            }
+        }
+        let mut changed = false;
+        if need_jp && !self.jp_loaded {
+            self.jp_loaded = self.push_file("cjk_jp", r"C:\Windows\Fonts\YuGothM.ttc")
+                || self.push_file("cjk_jp", r"C:\Windows\Fonts\YuGothR.ttc");
+            changed |= self.jp_loaded;
+        }
+        if need_kr && !self.kr_loaded {
+            self.kr_loaded = self.push_file("cjk_kr", r"C:\Windows\Fonts\malgun.ttf");
+            changed |= self.kr_loaded;
+        }
+        if changed {
+            self.rebuild(ctx);
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+    let pal = palette(dark);
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.override_text_color = None;
+    visuals.widgets.noninteractive.fg_stroke.color = pal.text;
+    visuals.widgets.inactive.fg_stroke.color = pal.text;
+    visuals.selection.bg_fill = pal.accent;
+    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+    ctx.set_visuals_of(theme, visuals);
+}
+
+fn badge(ui: &mut egui::Ui, p: Platform) {
+    let col = match p {
+        Platform::Kuwo => Color32::from_rgb(230, 145, 30),
+        Platform::QQ => Color32::from_rgb(38, 178, 106),
+        Platform::Netease => Color32::from_rgb(224, 65, 65),
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            col.r(),
+            col.g(),
+            col.b(),
+            34,
+        ))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(p.short()).size(10.0).strong().color(col));
+        });
+}
+
+fn fmt_secs(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
