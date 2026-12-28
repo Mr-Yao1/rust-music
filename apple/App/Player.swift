@@ -1,8 +1,9 @@
 import SwiftUI
 import AVFoundation
 import MediaPlayer
+import UserNotifications
 
-final class Player: ObservableObject {
+final class Player: NSObject, ObservableObject {
     @Published var checking = false
     @Published var updateNotice = ""
     @Published var showUpdate = false
@@ -13,16 +14,82 @@ final class Player: ObservableObject {
         let build = info?["CFBundleVersion"] as? String ?? "—"
         return "版本 \(version) · 构建 \(build)"
     }
-    func checkUpdate() {
-        guard !checking else { return }
+    @Published var automaticUpdates = UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")
+            if automaticUpdates {
+                checkIfDue()
+            } else {
+                updateBanner = ""
+                removeNotifications()
+            }
+        }
+    }
+    @Published private(set) var systemAlerts = UserDefaults.standard.bool(forKey:"updateSystemAlerts")
+    @Published var updateBanner = ""
+    private var updateTimer: Timer?
+    private let notificationID = "rustmusic.new-version"
+    private var openAfterCheck = false
+    private func removeNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers:[notificationID])
+        center.removeDeliveredNotifications(withIdentifiers:[notificationID])
+    }
+    func setSystemAlerts(_ enabled: Bool) {
+        guard enabled else {
+            systemAlerts = false
+            UserDefaults.standard.set(false,forKey:"updateSystemAlerts")
+            removeNotifications()
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options:[.alert]) { granted, _ in
+            DispatchQueue.main.async {
+                self.systemAlerts = granted
+                UserDefaults.standard.set(granted,forKey:"updateSystemAlerts")
+                if !granted { self.message = "系统通知未开启。请在系统设置中允许 Rust Music 发送通知，应用内提醒仍可使用。" }
+            }
+        }
+    }
+    private func notifyRelease(_ reply: Object) {
+        let number = reply.int("build")
+        let prefs = UserDefaults.standard
+        guard number > 0, number > prefs.integer(forKey:"lastAlertedBuild") else { return }
+        updateBanner = reply.str("message")
+        prefs.set(number,forKey:"lastAlertedBuild")
+        guard systemAlerts else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Rust Music · 发现新版本"
+        content.body = "版本 \(reply.str("version")) 已发布。点按查看更新和安装说明。"
+        let request = UNNotificationRequest(identifier:notificationID,content:content,trigger:nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if error != nil { self.report("系统通知发送失败，请查看应用内更新提示。") }
+        }
+    }
+    func checkIfDue() {
+        let remaining = UserDefaults.standard.double(forKey:"nextReleaseCheck") - Date().timeIntervalSince1970
+        guard automaticUpdates, !checking, !showUpdate, remaining <= 0 || remaining > 86400 else { return }
+        checkUpdate(automatic:true)
+    }
+    func checkUpdate(automatic:Bool = false) {
+        guard !checking else {
+            if !automatic { openAfterCheck = true }
+            return
+        }
         checking = true
-        projectURL = nil
         let build = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
-        DispatchQueue.global(qos:.userInitiated).async {
+        DispatchQueue.global(qos:.utility).async {
             let reply = Core.call("check_update",["key":"apple","i":build])
             DispatchQueue.main.async {
                 self.checking = false
-                self.updateNotice = reply.str("error").isEmpty ? reply.str("message") : reply.str("error")
+                let quiet = automatic && !self.openAfterCheck
+                self.openAfterCheck = false
+                if quiet && !self.automaticUpdates { return }
+                let error = reply.str("error")
+                let delay: TimeInterval = error.isEmpty ? 86400 : 3600
+                UserDefaults.standard.set(Date().timeIntervalSince1970 + delay,forKey:"nextReleaseCheck")
+                if quiet && !error.isEmpty { return }
+                self.updateNotice = error.isEmpty ? reply.str("message") : error
+                self.projectURL = nil
                 if reply.flag("available"), let url = URL(string:reply.str("url")) {
                     self.projectURL = url
                     #if os(macOS)
@@ -30,8 +97,15 @@ final class Player: ObservableObject {
                     #else
                     self.updateNotice += "\n新版需在 Mac 上用 Xcode 构建和签名后安装到 iPhone。"
                     #endif
+                    if quiet { self.notifyRelease(reply) }
+                } else if error.isEmpty {
+                    self.updateBanner = ""
+                    self.removeNotifications()
                 }
-                self.showUpdate = true
+                if !quiet {
+                    self.updateBanner = ""
+                    self.showUpdate = true
+                }
             }
         }
     }
@@ -60,7 +134,10 @@ final class Player: ObservableObject {
     private var offset = 0.0
     private var ticker: Timer?
     private var resumeOnEnd = false
-    init() {
+    override init() {
+        super.init()
+        UNUserNotificationCenter.current().delegate = self
+        updateTimer = Timer.scheduledTimer(withTimeInterval:300,repeats:true) { [weak self] _ in self?.checkIfDue() }
         engine.attach(node)
         engine.attach(eq)
         engine.connect(eq,to:engine.mainMixerNode,format:nil)
@@ -146,7 +223,8 @@ final class Player: ObservableObject {
         node.stop(); engine.stop(); file = nil
         playing = false; loading = true; state = result; progress = 0; length = 0; lines = []
         publish()
-        Core.network.async {
+        Core.network.cancelAllOperations()
+        Core.network.addOperation {
             let audio = Core.call("audio",track)
             DispatchQueue.main.async {
                 guard self.stamp == token else { return }
@@ -228,5 +306,17 @@ final class Player: ObservableObject {
             DispatchQueue.main.async {if let p = self {p.schedule(e.positionTime,play:p.playing)}}
             return .success
         }
+    }
+}
+
+extension Player: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.list, .banner])
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.notification.request.identifier == notificationID && response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            DispatchQueue.main.async { self.checkUpdate() }
+        }
+        completionHandler()
     }
 }

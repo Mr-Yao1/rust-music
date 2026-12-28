@@ -1,8 +1,8 @@
-# Rust Music · iPhone 和 Mac · v0.5.4（50400）
+# Rust Music · iPhone 和 Mac · v0.5.5（50500）
 
 这是本地 Xcode 源码工程，包含 Rust 核心和 SwiftUI 界面。工程目标为 iOS 16 及以上、macOS 13 及以上。Xcode 自身可能需要更新版 macOS。此包在 Windows 上做过 Rust 测试和工程静态检查，尚未在 Apple 设备上编译或签名。
 
-本版增加了跨平台歌曲版本匹配、临时故障重试、音频完整性检查和分音质缓存。升级时请保留原来的签名团队和 Bundle Identifier。
+本版修复了解析凭据互相覆盖的问题，增加了故障等待上限和切歌时的任务管理。升级时请保留原来的签名团队和 Bundle Identifier。
 
 ## 在 Mac 上准备
 
@@ -33,6 +33,10 @@ bash Tools/mac.sh
 脚本使用本机签名，构建成功后在 Finder 中选中 RustMusic.app。将它拖到“应用程序”即可。该构建未做 Developer ID 签名及公证，只面向本地测试。
 
 ## 检查更新
+
+- **macOS 与 iOS 更新提醒**　默认在启动及回到前台时按每天一次的频率检查更新。发现新版时显示应用内提醒，可在「设置 → 关于 Rust Music」开启「系统更新通知」并授权。同一构建只自动提醒一次。系统通知由应用本地发出，完全退出或被系统挂起时不会实时推送。
+
+检查失败会在运行期间约一小时后重试。拒绝通知权限不影响应用内提示或手动检查。
 
 在“设置 → 关于 Rust Music”中点击“检查更新”。macOS 还可从应用菜单选择“检查更新…”。检查操作会读取 GitHub 上的 updates.json，按 Apple 工程的 CFBundleVersion 比较版本。发现较新工程后可以下载 ZIP，在 Mac 上重新构建。iOS 仍需用原来的 Apple 账户和 Bundle Identifier 签名安装。
 

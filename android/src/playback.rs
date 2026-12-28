@@ -1,7 +1,7 @@
 // Shared playback policy. Keep the standalone Android and Apple source bundles in sync.
 use super::{
     http_client, request_xinghai, resolve_kuwo_anti, search_kuwo, search_netease, storage, Client,
-    Platform, Quality, ResolvedAudio, Song,
+    Issue, Platform, Quality, ResolvedAudio, Song,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,7 +81,7 @@ enum Route {
     Primary,
     Secondary,
 }
-fn resolve(client: &Client, s: &Song, q: Quality, r: Route) -> Option<ResolvedAudio> {
+fn resolve(client: &Client, s: &Song, q: Quality, r: Route) -> super::Resolution {
     match (s.platform, r) {
         (Platform::Kuwo, Route::Secondary) => resolve_kuwo_anti(client, &s.id),
         (Platform::Kuwo, Route::Primary) => request_xinghai(
@@ -103,7 +103,7 @@ fn resolve(client: &Client, s: &Song, q: Quality, r: Route) -> Option<ResolvedAu
                 ("quality", q.as_str().into()),
             ],
         ),
-        _ => None,
+        _ => Err(Issue::Missing),
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -174,9 +174,13 @@ pub(crate) fn resolve_url_for_song(
     song: &Song,
     q: Quality,
 ) -> Option<ResolvedAudio> {
-    routes(song, None, |s, r| Ok(resolve(client, s, q, r)))
-        .ok()
-        .flatten()
+    routes(song, None, |s, r| match resolve(client, s, q, r) {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ (Issue::Restricted | Issue::Http(429))) => Err(e.message()),
+        Err(_) => Ok(None),
+    })
+    .ok()
+    .flatten()
 }
 
 const MAX: u64 = 160 * 1024 * 1024;
@@ -321,23 +325,33 @@ fn obtain(
     let api = http_client(12);
     let media = http_client(45);
     let start = Instant::now();
-    let mut error = "没有找到匹配的可播放版本".to_string();
+    let mut error = None;
+    let mut issue = Issue::Missing;
     let result = routes(song, preferred, |s, r| {
         if start.elapsed().as_secs() > 75 {
             return Err("播放请求超时，请稍后重试".into());
         }
-        let Some(a) = resolve(&api, s, q, r) else {
-            return Ok(None);
+        let a = match resolve(&api, s, q, r) {
+            Ok(v) => v,
+            Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => {
+                return Err(e.message())
+            }
+            Err(e) => {
+                if e != Issue::Missing {
+                    issue = e;
+                }
+                return Ok(None);
+            }
         };
         let bytes = match retry(start, || receive(&media, &a)) {
             Ok(b) => b,
             Err(Failure::Denied) => return Err("播放权限受限或请求过于频繁".into()),
             Err(Failure::Transient) => {
-                error = "音频传输中断".into();
+                error = Some("音频传输中断".to_string());
                 return Ok(None);
             }
             Err(Failure::Invalid(e)) => {
-                error = e;
+                error = Some(e);
                 return Ok(None);
             }
         };
@@ -349,7 +363,7 @@ fn obtain(
         let (bytes, ext) = match inspect(bytes, expected) {
             Ok(v) => v,
             Err(e) => {
-                error = e;
+                error = Some(e);
                 return Ok(None);
             }
         };
@@ -377,7 +391,7 @@ fn obtain(
             ),
         )))
     })?;
-    result.ok_or(error)
+    result.ok_or_else(|| error.unwrap_or_else(|| issue.message()))
 }
 #[allow(dead_code)]
 pub fn download_source(song: &Song, q: Quality, path: &Path) -> Result<(), String> {

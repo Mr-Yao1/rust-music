@@ -36,6 +36,7 @@ extension View {
 }
 struct Home: View {
     @ObservedObject var p:Player
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @State private var page = 0
     @State private var picker = false
@@ -72,6 +73,14 @@ struct Home: View {
                             Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                             TextField("歌曲或歌手",text:$p.query).textFieldStyle(.plain).onSubmit {p.search()}
                             Button("搜索") {p.search()}.disabled(p.searching)
+                        }.panel()
+                    }
+                    if !p.updateBanner.isEmpty {
+                        HStack {
+                            Label(p.updateBanner,systemImage:"arrow.down.circle").font(.subheadline)
+                            Spacer()
+                            Button("查看更新") { p.updateBanner = ""; p.showUpdate = true }
+                            Button("稍后") { p.updateBanner = "" }
                         }.panel()
                     }
                     if !p.message.isEmpty {
@@ -115,6 +124,8 @@ struct Home: View {
             #endif
         }
         .background(LinearGradient(colors:[Color.indigo.opacity(0.15),Color.gray.opacity(0.09),Color.blue.opacity(0.13)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
+        .onAppear { p.checkIfDue() }
+        .onChange(of:scenePhase) { phase in if phase == .active { p.checkIfDue() } }
         .onChange(of:p.searching){ active in if !active {page = 1} }
         .sheet(isPresented:$showPlayer){NowPlaying(p:p)}
         .alert("检查更新",isPresented:$p.showUpdate) {
@@ -294,6 +305,12 @@ struct SettingsPanel:View {
             Spacer()
             Button("检查更新"){p.checkUpdate()}.disabled(p.checking).buttonStyle(.borderedProminent)
         }.panel()
+        VStack(alignment:.leading,spacing:10) {
+            Toggle("自动检查更新",isOn:$p.automaticUpdates)
+            Toggle("系统更新通知",isOn:Binding(get:{p.systemAlerts},set:{p.setSystemAlerts($0)}))
+                .disabled(!p.automaticUpdates)
+            Text("启动或回到前台时检查，每天一次。发现新版后会在应用内提醒，可选系统通知。").font(.caption).foregroundStyle(.secondary)
+        }.toggleStyle(.switch).panel()
         Text("本地缓存").font(.headline).padding(.top)
         choice("最大缓存","limit",["不限"] + (1...100).map { "\($0) GB" })
         Button("清理播放缓存"){_ = Core.call("clear");p.message = "缓存已清理"}.buttonStyle(.bordered)

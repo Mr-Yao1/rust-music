@@ -61,7 +61,7 @@ pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) 
 pub fn search_kuwo(query: &str, limit: usize) -> Vec<Song> {
     let client = http_client(8);
     let url = format!(
-        "http://search.kuwo.cn/r.s?all={}&ft=music&rformat=json&encoding=utf8&rn={}&pn=0&vipver=1&client=kt&mobi=1",
+        "https://search.kuwo.cn/r.s?all={}&ft=music&rformat=json&encoding=utf8&rn={}&pn=0&vipver=1&client=kt&mobi=1",
         urlencoding::encode(query),
         limit
     );

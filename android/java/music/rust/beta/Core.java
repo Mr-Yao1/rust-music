@@ -8,7 +8,7 @@ final class Core {
  static { System.loadLibrary("rustmusic"); }
  private static native String invoke(String body);
  static final ExecutorService io=Executors.newFixedThreadPool(4);
- static final ExecutorService audio=Executors.newSingleThreadExecutor();
+ static final ExecutorService audio=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(1),new ThreadPoolExecutor.DiscardOldestPolicy());
  static void init(Context c){call("init",c.getFilesDir().getAbsolutePath(),0);}
  static JSONObject obj(Object... kv){
   JSONObject o=new JSONObject();

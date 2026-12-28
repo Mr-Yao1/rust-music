@@ -13,137 +13,393 @@ const XINGHAI_HOSTS: [&str; 2] = [
     "https://yy.zddyr.top/lx/api/",
 ];
 
-struct CachedToken {
-    base: String,
-    token: String,
-    expires_at: Instant,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue {
+    Timeout,
+    Connect,
+    Http(u16),
+    Invalid,
+    Missing,
+    Storage,
+    Restricted,
+}
+impl Issue {
+    fn network(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            Self::Timeout
+        } else if e.is_connect() {
+            Self::Connect
+        } else {
+            Self::Invalid
+        }
+    }
+    fn message(self) -> String {
+        match self {
+            Self::Timeout => "解析服务响应超时，请稍后重试".into(),
+            Self::Connect => "无法连接解析服务，请检查网络或稍后重试".into(),
+            Self::Http(429) => "解析服务请求频繁，请稍后重试（429）".into(),
+            Self::Http(n) => format!("解析服务暂不可用（HTTP {n}）"),
+            Self::Restricted => "该来源未授权播放".into(),
+            Self::Invalid => "解析服务返回了无效数据".into(),
+            Self::Storage => "无法保存播放配置，请检查存储权限".into(),
+            Self::Missing => "未找到匹配的可播放版本".into(),
+        }
+    }
+    fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Connect | Self::Http(408 | 500..=599) | Self::Invalid
+        )
+    }
+}
+type Resolution = Result<ResolvedAudio, Issue>;
+fn response(
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<reqwest::blocking::Response, Issue> {
+    let r = request
+        .timeout(Duration::from_secs(5))
+        .send()
+        .map_err(Issue::network)?;
+    match r.status().as_u16() {
+        200..=299 => Ok(r),
+        401 => Err(Issue::Http(401)),
+        403 => Err(Issue::Restricted),
+        404 => Err(Issue::Missing),
+        n => Err(Issue::Http(n)),
+    }
+}
+fn read_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, Issue> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    response(request)?
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Issue::Connect)?;
+    if bytes.len() > 256 * 1024 {
+        return Err(Issue::Invalid);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Issue::Invalid)
 }
 
-static TOKEN_CACHE: Mutex<Option<CachedToken>> = Mutex::new(None);
-
-fn device_id() -> &'static str {
-    "rustmusic-win-01"
+// Never report credentials, query strings or temporary playback links in errors.
+#[derive(Default)]
+struct Gateway {
+    token: Option<(String, Instant)>,
+    cooldown: Option<(Issue, Instant)>,
 }
+impl Gateway {
+    fn blocked(&self, now: Instant) -> Option<Issue> {
+        self.cooldown
+            .filter(|(_, until)| *until > now)
+            .map(|(e, _)| e)
+    }
+    fn record(&mut self, issue: Option<Issue>, now: Instant) {
+        self.cooldown = issue
+            .filter(|e| e.transient() || *e == Issue::Http(429))
+            .map(|e| {
+                (
+                    e,
+                    now + Duration::from_secs(if e == Issue::Http(429) { 60 } else { 20 }),
+                )
+            });
+    }
+}
+static GATEWAYS: std::sync::LazyLock<[Mutex<Gateway>; 2]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::new(Gateway::default())));
 
-fn fetch_xinghai_token(client: &Client, base: &str, force_refresh: bool) -> Option<String> {
-    if !force_refresh {
-        if let Ok(guard) = TOKEN_CACHE.lock() {
-            if let Some(c) = guard.as_ref() {
-                if c.base == base && c.expires_at > Instant::now() {
-                    return Some(c.token.clone());
-                }
+fn installation_id(dir: &std::path::Path) -> std::io::Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::Write;
+    let path = dir.join("resolver-id");
+    if let Ok(id) = fs::read_to_string(&path) {
+        if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(id);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| std::io::Error::other("random"))?;
+    let id = bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
+    fs::create_dir_all(dir)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(id.as_bytes())?;
+    Ok(id)
+}
+fn device_id() -> Result<&'static str, Issue> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| installation_id(&storage::cache_dir().with_file_name("verified")).ok())
+        .as_deref()
+        .ok_or(Issue::Storage)
+}
+fn fetch_token(client: &Client, base: &str, state: &Mutex<Gateway>) -> Result<String, Issue> {
+    if let Ok(g) = state.lock() {
+        if let Some((token, until)) = &g.token {
+            if *until > Instant::now() {
+                return Ok(token.clone());
             }
         }
     }
-    let url = format!("{base}token.php?device_id={}", device_id());
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "lx-music")
-        .header("X-Client", "LX-Music-Mobile")
-        .send()
-        .ok()?;
-    let json: Value = resp.json().ok()?;
-    let token = json.pointer("/data/token")?.as_str()?.to_string();
-    let expires_in = json
+    let json = read_json(
+        client
+            .get(format!("{base}token.php"))
+            .query(&[("device_id", device_id()?)])
+            .header("User-Agent", "lx-music")
+            .header("X-Client", "LX-Music-Mobile"),
+    )?;
+    check_code(&json)?;
+    let token = json
+        .pointer("/data/token")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or(Issue::Invalid)?
+        .to_string();
+    let ttl = json
         .pointer("/data/expires_in")
-        .and_then(|v| v.as_u64())
+        .and_then(Value::as_u64)
         .unwrap_or(240)
-        .saturating_sub(30)
-        .max(60);
-    if let Ok(mut guard) = TOKEN_CACHE.lock() {
-        *guard = Some(CachedToken {
-            base: base.to_string(),
-            token: token.clone(),
-            expires_at: Instant::now() + Duration::from_secs(expires_in),
-        });
+        .min(86400);
+    let until = Instant::now() + Duration::from_secs(ttl - 30.min(ttl / 5));
+    if let Ok(mut g) = state.lock() {
+        g.token = Some((token.clone(), until))
     }
-    Some(token)
+    Ok(token)
 }
-
-fn request_xinghai(client: &Client, params: &[(&str, String)]) -> Option<ResolvedAudio> {
-    let query = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    for base in XINGHAI_HOSTS {
-        for use_fresh_token in [false, true] {
-            let Some(token) = fetch_xinghai_token(client, base, use_fresh_token) else { break };
-            let url = format!("{base}?{query}");
-            let Ok(resp) = client
-                .get(&url)
+fn check_code(json: &Value) -> Result<(), Issue> {
+    let code = json["code"]
+        .as_u64()
+        .or_else(|| json["code"].as_str()?.parse().ok());
+    match code {
+        Some(401 | 403) => Err(Issue::Restricted),
+        Some(429) => Err(Issue::Http(429)),
+        Some(n @ 500..=599) => Err(Issue::Http(n as u16)),
+        _ => Ok(()),
+    }
+}
+fn resolve_on(
+    client: &Client,
+    base: &str,
+    params: &[(&str, String)],
+    state: &Mutex<Gateway>,
+) -> Resolution {
+    let cached = state
+        .lock()
+        .is_ok_and(|g| g.token.as_ref().is_some_and(|(_, t)| *t > Instant::now()));
+    let mut token = fetch_token(client, base, state)?;
+    let request = |token: &str| {
+        read_json(
+            client
+                .get(base)
+                .query(params)
                 .header("X-Token", token)
                 .header("X-Client", "LX-Music-Mobile")
-                .header("Accept", "application/json")
-                .send()
-            else {
-                break;
-            };
-            let Ok(json) = resp.json::<Value>() else {
-                break;
-            };
-            let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-            if code == 200 {
-                let raw_url = json
-                    .get("url")
-                    .or_else(|| json.pointer("/data/url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                    let format = json
-                        .get("format")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("mp3")
-                        .to_string();
-                    let q = json
-                        .get("quality")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    return Some(ResolvedAudio {
-                        url: raw_url.to_string(),
-                        via: if q.is_empty() {
-                            "高速通道".to_string()
-                        } else {
-                            format!("通道 A · {q}")
-                        },
-                        format,
-                    });
-                }
+                .header("Accept", "application/json"),
+        )
+    };
+    let initial = request(&token);
+    let expired = match &initial {
+        Err(Issue::Http(401)) => true,
+        Ok(json) => json["code"] == 401 || json["code"] == "401",
+        _ => false,
+    };
+    let json = if cached && expired {
+        if let Ok(mut g) = state.lock() {
+            g.token = None
+        }
+        token = fetch_token(client, base, state)?;
+        request(&token)?
+    } else {
+        initial?
+    };
+    check_code(&json)?;
+    if json.get("code").is_none() {
+        return Err(Issue::Invalid);
+    }
+    if json["code"] != 200 && json["code"] != "200" {
+        return Err(Issue::Missing);
+    }
+    let url = json
+        .get("url")
+        .or_else(|| json.pointer("/data/url"))
+        .and_then(Value::as_str)
+        .ok_or(Issue::Missing)?;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(Issue::Invalid);
+    }
+    let q = json["quality"].as_str().unwrap_or("");
+    Ok(ResolvedAudio {
+        url: url.to_string(),
+        via: if q.is_empty() {
+            "高速通道".into()
+        } else {
+            format!("通道 A · {q}")
+        },
+        format: json["format"].as_str().unwrap_or("mp3").into(),
+    })
+}
+fn try_hosts(
+    states: &[Mutex<Gateway>],
+    mut run: impl FnMut(usize, &Mutex<Gateway>) -> Resolution,
+) -> Resolution {
+    let mut reason = Issue::Missing;
+    for (i, state) in states.iter().enumerate() {
+        let blocked = state.lock().ok().and_then(|g| g.blocked(Instant::now()));
+        let result = if let Some(e) = blocked {
+            Err(e)
+        } else {
+            let result = run(i, state);
+            if let Ok(mut g) = state.lock() {
+                g.record(result.as_ref().err().copied(), Instant::now());
             }
-            // Retry once with fresh token only on auth error
-            if code != 401 && code != 403 && json.get("auth").is_none() {
-                break;
-            }
+            result
+        };
+        match result {
+            Ok(v) => return Ok(v),
+            Err(Issue::Http(401)) => return Err(Issue::Restricted),
+            Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => return Err(e),
+            Err(e) if e != Issue::Missing => reason = e,
+            _ => {}
         }
     }
-    None
+    Err(reason)
+}
+fn request_xinghai(client: &Client, params: &[(&str, String)]) -> Resolution {
+    try_hosts(&*GATEWAYS, |i, state| {
+        resolve_on(client, XINGHAI_HOSTS[i], params, state)
+    })
 }
 
-fn resolve_kuwo_anti(client: &Client, rid: &str) -> Option<ResolvedAudio> {
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    #[test]
+    fn distinct_installations_reuse_local_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "rm-id-{}-{}",
+            std::process::id(),
+            env!("CARGO_PKG_NAME")
+        ));
+        let a = installation_id(&dir).unwrap();
+        assert_eq!(a, installation_id(&dir).unwrap());
+        assert_ne!(a, installation_id(&dir.join("second")).unwrap());
+        for d in [dir.join("second"), dir] {
+            fs::remove_file(d.join("resolver-id")).unwrap();
+            fs::remove_dir(d).unwrap()
+        }
+    }
+    #[test]
+    fn cached_tokens_are_scoped_and_codes_are_checked() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        for token in ["first", "second"] {
+            let state = Mutex::new(Gateway {
+                token: Some((token.into(), Instant::now() + Duration::from_secs(5))),
+                cooldown: None,
+            });
+            assert_eq!(fetch_token(&client, "unused", &state).unwrap(), token);
+        }
+        assert_eq!(
+            check_code(&serde_json::json!({"code":"429"})),
+            Err(Issue::Http(429))
+        );
+        assert_eq!(
+            check_code(&serde_json::json!({"code":504})),
+            Err(Issue::Http(504))
+        );
+    }
+    #[test]
+    fn outage_backoff_and_recovery() {
+        let states = [
+            Mutex::new(Gateway::default()),
+            Mutex::new(Gateway::default()),
+        ];
+        let mut calls = vec![];
+        for _ in 0..2 {
+            let result = try_hosts(&states, |i, _| {
+                calls.push(i);
+                if i == 0 {
+                    Err(Issue::Http(504))
+                } else {
+                    Ok(ResolvedAudio {
+                        url: "test".into(),
+                        via: String::new(),
+                        format: String::new(),
+                    })
+                }
+            });
+            assert!(result.is_ok());
+        }
+        assert_eq!(calls, [0, 1, 1]);
+        let g = states[0].lock().unwrap();
+        assert_eq!(g.blocked(Instant::now() + Duration::from_secs(21)), None);
+    }
+    #[test]
+    fn respect_denials_and_rate_limits() {
+        for err in [Issue::Restricted, Issue::Http(429)] {
+            let states = [
+                Mutex::new(Gateway::default()),
+                Mutex::new(Gateway::default()),
+            ];
+            let result = try_hosts(&states, |i, _| {
+                assert_eq!(i, 0);
+                Err(err)
+            });
+            assert_eq!(result.unwrap_err(), err);
+        }
+    }
+    #[test]
+    fn http_failures_are_distinct() {
+        use std::io::{Read, Write};
+        for (status, body, expected) in [
+            (504, "gateway", Issue::Http(504)),
+            (200, "<html>no</html>", Issue::Invalid),
+            (403, "denied", Issue::Restricted),
+            (429, "limited", Issue::Http(429)),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                write!(s,"HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap()
+            });
+            let client = Client::builder().no_proxy().build().unwrap();
+            let e = read_json(client.get(format!("http://{addr}/"))).unwrap_err();
+            assert_eq!(e, expected);
+            server.join().unwrap()
+        }
+    }
+}
+
+fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
     let url = format!(
-        "http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_{}&format=mp3&response=url",
+        "https://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_{}&format=mp3&response=url",
         rid.trim_start_matches("MUSIC_")
     );
-    let resp = client.get(&url).send().ok()?;
-    let text = resp.text().ok()?.trim().to_string();
+    let resp = response(client.get(&url))?;
+    let text = resp.text().map_err(Issue::network)?.trim().to_string();
     if text.starts_with("http://") || text.starts_with("https://") {
-        return Some(ResolvedAudio {
+        return Ok(ResolvedAudio {
             url: text,
             via: "通道 B".to_string(),
             format: "mp3".to_string(),
         });
     }
-    None
+    Err(Issue::Missing)
 }
 
 #[path = "playback.rs"]
 mod playback;
-pub use playback::{fetch_audio_file, download_source};
+pub use playback::{download_source, fetch_audio_file};
 
 pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
-    if song.platform == Platform::Local { return None; }
+    if song.platform == Platform::Local {
+        return None;
+    }
     let path = storage::cached_cover_path(song);
     if path.exists() {
         if let Ok(b) = fs::read(&path) {

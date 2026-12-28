@@ -19,7 +19,13 @@ enum Core {
     static let originals = root.appendingPathComponent("local", isDirectory: true)
     static let temp = base.appendingPathComponent("cache", isDirectory: true)
     static let transfers = DispatchQueue(label: "music.exports", qos: .utility)
-    static let network = DispatchQueue(label: "music.source", qos: .userInitiated)
+    static let network: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "music.source"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
     static let rates = [320,256,192,128]
     static func call(_ op: String, _ args: Object = [:]) -> Object {
         let body: Object = ["op": op, "arg": args]
