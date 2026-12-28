@@ -296,6 +296,11 @@ struct SettingsPanel:View {
             HStack {Text("下载目录");Spacer();Text(p.directory).lineLimit(1).foregroundStyle(.secondary);Button("更改",action:folder)}.panel()
             Button("恢复默认目录"){UserDefaults.standard.removeObject(forKey:"downloadBookmark");p.directory = Core.standardFolder.lastPathComponent}
         }
+        Section {
+            Text("备用音源").font(.headline).padding(.top)
+            Text("播放失败后自动尝试本地音乐、缓存及下列个人曲库。访问密钥保存在钥匙串。").font(.caption).foregroundStyle(.secondary)
+            ForEach(0..<2,id:\.self) { i in LibraryRow(index:i) }
+        }
         Text("关于 Rust Music").font(.headline).padding(.top)
         HStack {
             VStack(alignment:.leading,spacing:4) {
@@ -314,5 +319,53 @@ struct SettingsPanel:View {
         Text("本地缓存").font(.headline).padding(.top)
         choice("最大缓存","limit",["不限"] + (1...100).map { "\($0) GB" })
         Button("清理播放缓存"){_ = Core.call("clear");p.message = "缓存已清理"}.buttonStyle(.bordered)
+    }
+}
+
+struct LibraryRow:View {
+    let index:Int
+    @State private var url = ""
+    @State private var token = ""
+    @State private var busy = false
+    @State private var connected = false
+    @State private var notice = ""
+    private func refresh() {
+        url = Core.call("library_address",["i":index]).str("url")
+        connected = !url.isEmpty
+    }
+    private func save(_ remove: Bool) {
+        let server = remove ? "" : url.trimmingCharacters(in:.whitespacesAndNewlines)
+        let secret = remove ? "" : token.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard remove || (!server.isEmpty && !secret.isEmpty) else {notice = "请输入地址和密钥";return}
+        busy = true
+        token = ""
+        notice = ""
+        DispatchQueue.global(qos:.userInitiated).async {
+            let result = LibraryVault.save(index,server,secret)
+            DispatchQueue.main.async {
+                busy = false
+                notice = result
+                if result.isEmpty {refresh()}
+            }
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text(LibraryVault.names[index]).bold()
+                Spacer()
+                Text(connected ? "已连接" : "未连接").font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("https://music.example.com",text:$url)
+                .autocorrectionDisabled().textFieldStyle(.roundedBorder)
+            SecureField(index == 0 ? "OpenSubsonic API Key" : "Jellyfin Access Token",text:$token)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("测试并保存"){save(false)}.buttonStyle(.borderedProminent)
+                if connected { Button("断开"){save(true)}.buttonStyle(.bordered) }
+                if busy {ProgressView().controlSize(.small)}
+            }
+            if !notice.isEmpty {Text(notice).font(.caption).foregroundStyle(.secondary)}
+        }.disabled(busy).panel().onAppear {refresh()}
     }
 }

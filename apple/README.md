@@ -1,4 +1,4 @@
-# Rust Music · iPhone 和 Mac · v0.5.5（50500）
+# Rust Music · iPhone 和 Mac · v0.5.6（50600）
 
 这是本地 Xcode 源码工程，包含 Rust 核心和 SwiftUI 界面。工程目标为 iOS 16 及以上、macOS 13 及以上。Xcode 自身可能需要更新版 macOS。此包在 Windows 上做过 Rust 测试和工程静态检查，尚未在 Apple 设备上编译或签名。
 
@@ -39,6 +39,10 @@ bash Tools/mac.sh
 检查失败会在运行期间约一小时后重试。拒绝通知权限不影响应用内提示或手动检查。
 
 在“设置 → 关于 Rust Music”中点击“检查更新”。macOS 还可从应用菜单选择“检查更新…”。检查操作会读取 GitHub 上的 updates.json，按 Apple 工程的 CFBundleVersion 比较版本。发现较新工程后可以下载 ZIP，在 Mac 上重新构建。iOS 仍需用原来的 Apple 账户和 Bundle Identifier 签名安装。
+
+## 备用音源
+
+在「设置 → 备用音源」输入 Navidrome 的 HTTPS 地址和 OpenSubsonic API Key，或 Jellyfin 的 HTTPS 地址和用户访问令牌。测试通过后保存在本机钥匙串。在线播放失败时优先查找已导入音乐和缓存，再依次检查已连接的 Navidrome 和 Jellyfin。旧版导入的文件如果没有歌手标签，需重新导入带有完整标签的文件才能参与自动匹配。
 
 ## 使用与验收
 

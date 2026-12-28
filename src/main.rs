@@ -19,6 +19,7 @@ mod tray_hotkey;
 mod ui;
 mod update;
 mod win_platform;
+mod vault;
 
 use eframe::egui::ViewportBuilder;
 

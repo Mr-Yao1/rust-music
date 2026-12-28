@@ -147,6 +147,12 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     };
     if op == "device_abi" { return Ok(json!({"abi":abi})); }
     if op == "check_update" { return updates::check(abi,idx as u64); }
+    if op=="library_address" {return Ok(json!({"url":resolver::libraries::address(idx)}))}
+    if op=="library_restore" || op=="library_test" {
+        let url=arg["url"].as_str().unwrap_or("");
+        if op=="library_test" {resolver::libraries::test(idx,url,key)?;}else{resolver::libraries::connect(idx,url,key,false)?;}
+        return Ok(json!({"ok":true}))
+    }
     let db = LIBRARY.get_or_init(|| Mutex::new(Library::load()));
     let lock = || db.lock().unwrap_or_else(|e| e.into_inner());
     match op {
@@ -190,10 +196,11 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 return Ok(json!({"path":path}));
             }
             let quality = [Quality::Q128k, Quality::Q320k, Quality::Flac][lock().quality.min(2)];
-            let (path, _) = resolver::fetch_audio_file(&song, quality)?;
+            let local = if arg["skipLocal"]==true{vec![]}else{lock().local.clone()};
+            let (path, via) = resolver::fetch_with_library(&song,quality,&local)?;
             let limit = lock().limit;
             storage::maintain_cache(limit, Some(&song));
-            return Ok(json!({"uri":path}));
+            return Ok(json!({"uri":path,"via":via}));
         }
         "cache" => return Ok(json!({"size":storage::format_bytes(storage::cache_total_bytes())})),
         "clear" => {
@@ -219,7 +226,7 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     id: uri.into(),
                     title: item["title"].as_str().unwrap_or("本地音乐").into(),
                     artist: item["artist"].as_str().unwrap_or("本地音乐").into(),
-                    album: String::new(),
+                    album: item["album"].as_str().unwrap_or_default().into(),
                     cover_url: None,
                     duration_secs: item["duration"].as_u64().unwrap_or(0) / 1000,
                 });

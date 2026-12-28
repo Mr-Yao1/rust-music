@@ -409,7 +409,61 @@ fn intact(path: &Path, v: &Verified) -> bool {
     fs::metadata(path).is_ok_and(|m| m.len() <= MAX)
         && fs::read(path).is_ok_and(|b| fingerprint(&b) == v.digest)
 }
+#[path = "libraries.rs"]
+pub(crate) mod libraries;
+
+pub(crate) fn local_match(song: &Song, locals: &[Song]) -> Option<PathBuf> {
+    locals
+        .iter()
+        .filter(|s| s.platform == Platform::Local && s.duration_secs > 0)
+        .filter_map(|s| {
+            let rank = score(song, s)?;
+            let path = if let Some(name) = s.id.strip_prefix("local://") {
+                if name.starts_with('.') || name.contains(['/', '\\']) || name.is_empty() {
+                    return None;
+                }
+                storage::cache_dir().with_file_name("local").join(name)
+            } else {
+                PathBuf::from(&s.id)
+            };
+            if s.id.starts_with("content://") || (path.is_absolute() && path.is_file()) {
+                Some((rank, path))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|v| v.0)
+        .map(|v| v.1)
+}
+fn alternative_cache(
+    song: &Song,
+    q: Quality,
+    dir: &Path,
+    records: &Path,
+) -> Option<(PathBuf, String)> {
+    for alt in [Quality::Flac, Quality::Q320k, Quality::Q128k] {
+        if alt == q {
+            continue;
+        }
+        let key = stem(song, alt);
+        if let Some(v) = lookup(&records.join(format!("{key}.json")), song, alt) {
+            let p = dir.join(format!("{key}.{}", v.ext));
+            if intact(&p, &v) {
+                return Some((p, format!("备用缓存 · {}", alt.as_str())));
+            }
+        }
+    }
+    None
+}
+#[allow(dead_code)]
 pub fn fetch_audio_file(song: &Song, q: Quality) -> Result<(PathBuf, String), String> {
+    fetch_with_library(song, q, &[])
+}
+pub fn fetch_with_library(
+    song: &Song,
+    q: Quality,
+    locals: &[Song],
+) -> Result<(PathBuf, String), String> {
     if song.platform == Platform::Local {
         let p = PathBuf::from(&song.id);
         if p.is_absolute() && p.is_file() {
@@ -429,9 +483,26 @@ pub fn fetch_audio_file(song: &Song, q: Quality) -> Result<(PathBuf, String), St
             return Ok((path, format!("本地缓存 · {}", v.source.platform.short())));
         }
     }
+    let offline = || {
+        local_match(song, locals)
+            .map(|p| (p, "备用 · 本地音乐".to_string()))
+            .or_else(|| alternative_cache(song, q, &dir, &records))
+    };
+    // Do not queue another network search for a locally available song during an outage.
+    if super::GATEWAYS
+        .iter()
+        .all(|m| m.lock().is_ok_and(|g| g.blocked(Instant::now()).is_some()))
+    {
+        if let Some(hit) = offline() {
+            return Ok(hit);
+        }
+    }
     let (bytes, v, via) = match obtain(song, q, preferred.as_ref()) {
         Ok(value) => value,
         Err(reason) => {
+            if let Some(hit) = offline() {
+                return Ok(hit);
+            }
             // Legacy entries lack source and quality. Only allow verified offline fallback.
             for ext in ["mp3", "flac", "wav", "m4a", "ogg"] {
                 let path = dir.join(format!("{}.{ext}", song.cache_stem()));
@@ -441,7 +512,7 @@ pub fn fetch_audio_file(song: &Song, q: Quality) -> Result<(PathBuf, String), St
                     return Ok((path, "旧版缓存 · 音质未知".into()));
                 }
             }
-            return Err(reason);
+            return libraries::fallback(song, reason);
         }
     };
     let target = dir.join(format!("{key}.{}", v.ext));
@@ -491,7 +562,7 @@ mod tests {
         b.duration_secs = 0;
         assert!(score(&a, &b).is_none());
     }
-    fn wav(seconds: u32) -> Vec<u8> {
+    pub(super) fn wav(seconds: u32) -> Vec<u8> {
         let n = seconds * 16000;
         let mut b =
             b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data...."
@@ -500,6 +571,45 @@ mod tests {
         b[40..44].copy_from_slice(&n.to_le_bytes());
         b.resize(44 + n as usize, 0);
         b
+    }
+    #[test]
+    fn local_and_cache_fallback() {
+        let mut s = song();
+        s.duration_secs = 6;
+        let root = std::env::temp_dir().join(format!("rm-fallback-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let q = Quality::Q320k;
+        let key = stem(&s, q);
+        let path = root.join(format!("{key}.wav"));
+        let bytes = wav(6);
+        atomic(&path, &bytes).unwrap();
+        let mut local = s.clone();
+        local.platform = Platform::Local;
+        local.id = path.to_string_lossy().into_owned();
+        assert_eq!(local_match(&s, &[local.clone()]), Some(path.clone()));
+        local.artist = "其他歌手".into();
+        assert!(local_match(&s, &[local]).is_none());
+        let meta = Verified {
+            source: s.clone(),
+            route: Route::Primary,
+            quality: q,
+            ext: "wav".into(),
+            digest: fingerprint(&bytes),
+        };
+        let record = root.join(format!("{key}.json"));
+        atomic(&record, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(alternative_cache(&s, q, &root, &root).is_none());
+        assert_eq!(
+            alternative_cache(&s, Quality::Flac, &root, &root)
+                .unwrap()
+                .0,
+            path
+        );
+        atomic(&path, b"damaged").unwrap();
+        assert!(alternative_cache(&s, Quality::Flac, &root, &root).is_none());
+        fs::remove_file(path).unwrap();
+        fs::remove_file(record).unwrap();
+        fs::remove_dir(root).unwrap();
     }
     #[test]
     fn integrity() {

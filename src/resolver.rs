@@ -394,6 +394,8 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
 
 #[path = "playback.rs"]
 mod playback;
+pub(crate) use playback::{libraries,fetch_with_library};
+#[cfg(test)]
 pub use playback::fetch_audio_file;
 pub(crate) use playback::resolve_url_for_song;
 

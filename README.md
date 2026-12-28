@@ -10,22 +10,50 @@ Rust Music 是一款以 Rust 为核心的音乐播放器。可以搜索和播放
 
 | 系统 OS | 下载 Download | 版本与说明 |
 | :--- | :--- | :--- |
-| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-Android-v0.5.5-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-Android-v0.5.5-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-Android-v0.5.5-x86_64.apk) | v0.5.5 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
-| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-v0.5.5-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-v0.5.5-windows-x64.zip) | v0.5.5 · 首次安装选 Setup，免安装选 Portable。 |
-| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-Apple-Xcode.zip) | v0.5.5 · 构建 50500 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.5.5/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
-| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/Rust-Music-Apple-Xcode.zip) | v0.5.5 · 构建 50500 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.5.5/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
+| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-Android-v0.5.6-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-Android-v0.5.6-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-Android-v0.5.6-x86_64.apk) | v0.5.6 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
+| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-v0.5.6-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-v0.5.6-windows-x64.zip) | v0.5.6 · 首次安装选 Setup，免安装选 Portable。 |
+| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-Apple-Xcode.zip) | v0.5.6 · 构建 50600 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.5.6/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
+| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/Rust-Music-Apple-Xcode.zip) | v0.5.6 · 构建 50600 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.5.6/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
 
-[查看 v0.5.5 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.5.5) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.5/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
+[查看 v0.5.6 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.5.6) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.5.6/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
 
 macOS 和 iOS 使用同一份 Xcode 工程。当前仅提供源码，尚未在 Apple 设备上编译验证，暂无 DMG 或已签名 IPA。
 
-## v0.5.5 更新内容
+## v0.5.6 更新内容
+
+- **自动切换备用音源**　Windows、Android、macOS 和 iOS 播放在线曲目失败时，自动尝试本地同版本音乐和缓存，无需额外账号。
+- **个人曲库**　可在「设置 → 备用音源」连接 Navidrome 和 Jellyfin。两者都已配置时，先查 Navidrome，再查 Jellyfin。请使用自己的 HTTPS 服务器和个人访问凭据。
+- **版本校验**　核对曲名、歌手、专辑和时长，拒绝不匹配的版本。服务器返回的文件须通过音频校验。当前曲库中没有原曲，且本机也没有可用副本时，仍可能无法播放。
+- **凭据保护**　Windows 使用 DPAPI，Android 使用 Android Keystore，macOS 和 iOS 使用钥匙串。每台设备分别设置，可随时断开。
+
+## 解析与通知
 
 - **更换设备后首次播放**　四端分别为每次安装生成并保存随机标识，解析服务的临时凭据按服务地址独立缓存，避免不同服务互相覆盖。搜索与备用解析请求改用 HTTPS。
-- **服务故障处理**　单次解析请求限时 5 秒。连接失败、超时或服务端异常后，已出错的节点暂停尝试 20 秒。权限受限或请求过于频繁时会停止本次尝试。
+- **服务故障处理**　单次解析请求限时 5 秒。连接失败、超时或服务端异常后，已出错的节点暂停尝试 20 秒。权限受限或请求过于频繁时停止该服务的尝试，仍可匹配个人曲库。
 - **macOS 与 iOS 更新提醒**　默认在启动及回到前台时按每天一次的频率检查更新。发现新版时显示应用内提醒，可在「设置 → 关于 Rust Music」开启「系统更新通知」并授权。同一构建只自动提醒一次。系统通知由应用本地发出，完全退出或被系统挂起时不会实时推送。
 - **切歌响应**　Android、macOS 和 iOS 允许新曲目与仍在等待的上一首并行处理，并跳过尚未开始的过时任务。
 - **错误提示**　区分解析连接失败、超时、部分 HTTP 错误、权限限制和没有匹配版本。已验证的缓存仍可在本机使用，其他设备需独立获取音频。第三方服务中断时，未缓存曲目仍可能暂时无法播放。
+
+## 备用音源
+
+在线曲目无法播放时，Rust Music 会按下面的顺序查找相同版本。切换只用于播放，下载和导出仍遵循原来的设置。
+
+1. 查找本机已有的同版本音乐。Windows 检查播放队列、最近播放和收藏里的本地文件。Android、macOS 和 iOS 检查导入的本地音乐。匹配需要歌名、歌手和时长，双方都有专辑信息时还要核对专辑名。缺少标签的文件仍可直接打开。
+2. 尝试通过完整性校验的其他音质缓存，再试旧版缓存。备用音质可能与设置不同。两个解析节点均在暂停重试期间，会先检查本地音乐和其他音质缓存。
+3. 依次查询已连接的 Navidrome 和 Jellyfin。曲库只提供你有权访问并且服务器上已有的文件。连接一个即可使用，两个都连接时，第一个服务失效或找不到匹配版本，会继续尝试第二个。
+
+### 连接个人曲库
+
+在 Windows 打开「设置 → 常规 → 备用音源」，在手机或 Mac 打开「设置 → 备用音源」。输入服务器的 HTTPS 根地址，例如 `https://music.example.com`，使用子路径部署时保留子路径。避免使用会跳转的地址。不要把密钥写进地址栏。
+
+| 服务 | 凭据 | 连接测试 |
+| --- | --- | --- |
+| [Navidrome](https://www.navidrome.org/docs/developers/subsonic-api/) | 支持 [OpenSubsonic API Key](https://opensubsonic.github.io/docs/extensions/apikeyauth/) 的个人密钥 | 调用 ping 检查接口 |
+| [Jellyfin](https://github.com/jellyfin/jellyfin) | 可读取本人曲库的用户访问令牌（Access Token） | 查询当前用户 /Users/Me |
+
+选择「测试并保存」。连接测试通过表示服务响应正常，仍需确认曲库里有对应版本的歌曲。手机在外出时也要能访问该服务器。地址和密钥只在本机保存，Windows 使用 DPAPI，Android 使用 Android Keystore 保护的密钥，Apple 使用钥匙串。每台设备需要分别配置。
+
+使用个人曲库时，播放器会向相应服务器发送歌名进行匹配。Navidrome 的 API Key 随 HTTPS 查询参数发送，服务器或代理日志可能记录参数。请勿分享访问日志、密钥或数据目录。选择「断开」可以移除连接，已用于播放的临时音频可通过「清理缓存」删除。
 
 ## 播放与更新说明
 
@@ -124,8 +152,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 
 ```powershell
 $dist = (Resolve-Path dist).Path
-.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.5.5
-makensis /INPUTCHARSET UTF8 /DVERSION=0.5.5 "/DDIST=$dist" packaging\windows.nsi
+.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.5.6
+makensis /INPUTCHARSET UTF8 /DVERSION=0.5.6 "/DDIST=$dist" packaging\windows.nsi
 ```
 
 打包时需要 `dist/THIRD-PARTY-NOTICES.txt`。GitHub Release 须附同名的 `rust-music.exe`、`rust-music.exe.sig` 和对应源码，标签格式为 `v主版本.次版本.补丁`。正式签名私钥仅保存在发布者电脑的 `.signing` 目录，由 Windows 当前用户保护，请勿上传。

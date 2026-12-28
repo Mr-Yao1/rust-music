@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Security
 
 typealias Object = [String: Any]
 extension Dictionary where Key == String, Value == Any {
@@ -38,7 +39,9 @@ enum Core {
     static func start() -> Object {
         do {
             for d in [originals,temp] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
-            return call("init",["key":root.path])
+            let state = call("init",["key":root.path])
+            LibraryVault.restore()
+            return state
         } catch { return ["error":error.localizedDescription] }
     }
     static func add(_ urls: [URL]) throws {
@@ -50,7 +53,11 @@ enum Core {
             let dest = originals.appendingPathComponent(name)
             try fm.copyItem(at:source,to:dest)
             let duration = (try? AVAudioPlayer(contentsOf: dest).duration) ?? 0
-            items.append(["uri":"local://"+name, "title":source.deletingPathExtension().lastPathComponent, "artist":"本地音乐", "duration":Int(duration * 1000)])
+            let meta = AVURLAsset(url:dest).commonMetadata
+            func field(_ key: AVMetadataKey) -> String? {
+                meta.first(where: { $0.commonKey == key })?.stringValue
+            }
+            items.append(["uri":"local://"+name, "title":field(.commonKeyTitle) ?? source.deletingPathExtension().lastPathComponent, "artist":field(.commonKeyArtist) ?? "本地音乐", "album":field(.commonKeyAlbumName) ?? "", "duration":Int(duration * 1000)])
         }
         let response = call("local",["items":items])
         if !response.str("error").isEmpty { throw MusicError(text:response.str("error")) }
@@ -101,5 +108,46 @@ enum Core {
             return name
         }
         throw MusicError(text:"同名文件过多")
+    }
+}
+
+enum LibraryVault {
+    static let names = ["Navidrome", "Jellyfin"]
+    private static func query(_ index:Int) -> [String:Any] {
+        [kSecClass as String:kSecClassGenericPassword,
+         kSecAttrService as String:(Bundle.main.bundleIdentifier ?? "RustMusic") + ".libraries",
+         kSecAttrAccount as String:names[index]]
+    }
+    static func restore() {
+        for i in names.indices {
+            var req = query(i)
+            req[kSecReturnData as String] = true
+            req[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item:CFTypeRef?
+            guard SecItemCopyMatching(req as CFDictionary,&item) == errSecSuccess,
+                  let bytes = item as? Data,
+                  let obj = (try? JSONSerialization.jsonObject(with:bytes)) as? Object else {continue}
+            _ = Core.call("library_restore",obj)
+        }
+    }
+    static func save(_ index:Int,_ url:String,_ key:String) -> String {
+        let args:Object = ["i":index,"url":url,"key":key]
+        let checked = Core.call("library_test",args)
+        guard checked.flag("ok") else { return checked.str("error") }
+        let q = query(index)
+        var status:OSStatus
+        if url.isEmpty {
+            status = SecItemDelete(q as CFDictionary)
+            if status == errSecItemNotFound {status = errSecSuccess}
+        } else {
+            guard let bytes = try? JSONSerialization.data(withJSONObject:args) else {return "配置无效"}
+            let attrs:[String:Any] = [kSecValueData as String:bytes,kSecAttrAccessible as String:kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            status = SecItemUpdate(q as CFDictionary,attrs as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(q.merging(attrs){_,new in new} as CFDictionary,nil)
+            }
+        }
+        guard status == errSecSuccess else {return "无法更新钥匙串，请检查访问权限"}
+        return Core.call("library_restore",args).str("error")
     }
 }

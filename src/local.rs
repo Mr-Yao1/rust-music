@@ -216,6 +216,14 @@ mod tests {
     #[test]
     fn cores_in_sync() {
         assert_eq!(
+            include_bytes!("libraries.rs"),
+            include_bytes!("../android/src/libraries.rs")
+        );
+        assert_eq!(
+            include_bytes!("libraries.rs"),
+            include_bytes!("../apple/core/src/libraries.rs")
+        );
+        assert_eq!(
             include_bytes!("playback.rs"),
             include_bytes!("../android/src/playback.rs")
         );

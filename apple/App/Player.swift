@@ -229,6 +229,7 @@ final class Player: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard self.stamp == token else { return }
                 self.loading = false
+                if audio.str("via").hasPrefix("备用") {self.message = audio.str("via")}
                 let path = audio.str("uri")
                 guard !path.isEmpty else { self.message = audio.str("error");return }
                 do {

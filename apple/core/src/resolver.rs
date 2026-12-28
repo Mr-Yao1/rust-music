@@ -394,7 +394,8 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
 
 #[path = "playback.rs"]
 mod playback;
-pub use playback::{download_source, fetch_audio_file};
+pub(crate) use playback::{libraries,fetch_with_library};
+pub use playback::download_source;
 
 pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
     if song.platform == Platform::Local {

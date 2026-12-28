@@ -223,6 +223,31 @@ public class MainActivity extends Activity {
    });
   });
  }
+ void libraryDialog(int index,String name,String saved){
+  LinearLayout l=new LinearLayout(this);
+  l.setOrientation(LinearLayout.VERTICAL);l.setPadding(dp(20),dp(8),dp(20),0);
+  EditText url=new EditText(this),key=new EditText(this);
+  url.setHint("https://music.example.com");url.setSingleLine();url.setText(saved);
+  key.setHint(index==0?"OpenSubsonic API Key":"Jellyfin Access Token");
+  key.setSingleLine();key.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+  key.setSaveEnabled(false);
+  l.addView(url);l.addView(key);
+  AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(name).setView(l)
+   .setPositiveButton("测试并保存",(d,x)->{
+     String u=url.getText().toString().trim(),k=key.getText().toString().trim();
+     if(u.isEmpty()||k.isEmpty()){toast("请输入服务器地址和访问密钥");return;}
+     saveLibrary(index,u,k);
+   }).setNegativeButton("取消",null);
+  if(!saved.isEmpty())b.setNeutralButton("断开",(d,x)->saveLibrary(index,"",""));
+  b.show();
+ }
+ void saveLibrary(int i,String url,String key){
+  toast(url.isEmpty()?"正在断开…":"正在检查个人曲库…");
+  io.execute(()->{
+    String result=LibraryVault.change(getApplicationContext(),i,url,key);
+    runOnUiThread(()->{if(isDestroyed())return;toast(result);render();});
+  });
+ }
  void settings(){
   head("外观与歌词");
   tile("深色主题","切换界面配色",state.optBoolean("dark")?"已开启":"已关闭",()->{call("dark");render();});
@@ -230,6 +255,14 @@ public class MainActivity extends Activity {
   head("播放");
   setting("播放音质","quality",new String[]{"标准 128 kbps","高品质 320 kbps","无损 FLAC"},state.optInt("quality"));
   setting("均衡器","preset",EQ,state.optInt("preset"));
+  head("备用音源");
+  tile("自动切换","解析失败后尝试已导入的本地音乐、缓存，再按顺序尝试个人曲库","已开启",()->toast("可在音乐库导入同版本本地歌曲"));
+  for(int n=0;n<2;n++){
+    final int i=n;
+    String name=i==0?"Navidrome":"Jellyfin";
+    String saved=call("library_address","",i).optString("url");
+    tile(name,saved.isEmpty()?"未连接":saved,saved.isEmpty()?"连接":"管理",()->libraryDialog(i,name,saved));
+  }
   head("歌曲下载");
   setting("下载格式","download_format",Downloads.FORMATS,state.optInt("download_format"));
   if(state.optInt("download_format")==0)setting("下载音质","download_quality",Downloads.QUALITY,state.optInt("download_quality"));
@@ -286,15 +319,15 @@ public class MainActivity extends Activity {
   io.execute(()->{
    JSONArray items=new JSONArray();
    for(Uri uri:uris){
-    String title="本地音乐",artist="未知歌手";long length=0;
+    String title="本地音乐",artist="未知歌手",album="";long length=0;
     try{getContentResolver().takePersistableUriPermission(uri,1);}catch(Exception e){try(android.content.res.AssetFileDescriptor fd=getContentResolver().openAssetFileDescriptor(uri,"r")){if(fd==null)continue;}catch(Exception failed){continue;}}
     try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst())title=c.getString(0);}catch(Exception ignored){}
     MediaMetadataRetriever r=new MediaMetadataRetriever();
     try{
      r.setDataSource(this,uri);String t=r.extractMetadata(7),a=r.extractMetadata(2);
-     if(t!=null)title=t;if(a!=null)artist=a;length=Long.parseLong(r.extractMetadata(9));
+     if(t!=null)title=t;if(a!=null)artist=a;album=r.extractMetadata(1);length=Long.parseLong(r.extractMetadata(9));
     }catch(Exception ignored){}finally{try{r.release();}catch(Exception ignored){}}
-    items.put(obj("uri",uri.toString(),"title",title,"artist",artist,"duration",length));
+    items.put(obj("uri",uri.toString(),"title",title,"artist",artist,"album",album,"duration",length));
    }
    JSONObject res=call("local",obj("items",items));runOnUiThread(()->{
     if(isDestroyed())return;

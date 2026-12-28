@@ -36,6 +36,7 @@ enum NavTab {
 }
 
 enum BgMsg {
+    Library(usize, Result<(), String>),
     Local(u64, Vec<Song>),
     Folder(Result<Option<PathBuf>, ()>),
     DownloadProgress(String),
@@ -179,6 +180,10 @@ pub struct MusicApp {
     download_tx: Sender<(Song, Quality, PathBuf, Lang)>,
     download_notice: Option<(String, Option<PathBuf>)>,
     picking: bool,
+    library_url: [String; 2],
+    library_key: [String; 2],
+    library_busy: [bool; 2],
+    library_result: [String; 2],
     open_seq: u64,
     inbox_check: Instant,
     error_msg: Option<String>,
@@ -322,6 +327,10 @@ impl MusicApp {
             download_tx,
             download_notice: None,
             picking: false,
+            library_url: std::array::from_fn(crate::vault::restore),
+            library_key: Default::default(),
+            library_busy: [false; 2],
+            library_result: Default::default(),
             open_seq: 0,
             inbox_check: Instant::now(),
             error_msg: None,
@@ -568,9 +577,17 @@ impl MusicApp {
         let quality = self.saved.settings.quality;
         let tx = self.bg_tx.clone();
         let ctx_a = ctx.clone();
+        let locals: Vec<_> = self
+            .queue
+            .iter()
+            .chain(&self.saved.favorites)
+            .chain(&self.saved.history)
+            .filter(|s| s.platform == Platform::Local)
+            .cloned()
+            .collect();
         let song_a = song.clone();
         thread::spawn(move || {
-            match resolver::fetch_audio_file(&song_a, quality) {
+            match resolver::fetch_with_library(&song_a, quality, &locals) {
                 Ok((path, via)) => {
                     let _ = tx.send(BgMsg::AudioReady {
                         req_id,
@@ -733,6 +750,13 @@ impl MusicApp {
         let lang = self.lang();
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::Library(i, result) => {
+                    self.library_busy[i] = false;
+                    if result.is_ok() {
+                        self.library_url[i] = resolver::libraries::address(i)
+                    }
+                    self.library_result[i] = result.err().unwrap_or_default();
+                }
                 BgMsg::Local(seq, list) => {
                     if seq != self.open_seq {
                         continue;
@@ -2587,6 +2611,94 @@ impl MusicApp {
         });
         ui.add_space(8.);
     }
+    fn library_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
+        let lang = self.lang();
+        section(ui, pal, t(lang, "备用音源", "Playback fallback"));
+        ui.label(RichText::new(t(lang,"解析失败后依次尝试本地音乐、其他音质缓存、旧缓存及已连接的个人曲库。","On failure, try local tracks, other cached qualities, legacy cache and connected libraries.")).size(12.).color(pal.dim));
+        for (i, name) in resolver::libraries::NAMES.iter().enumerate() {
+            let connected = !resolver::libraries::address(i).is_empty();
+            let mut action = None;
+            ui.push_id(("library", i), |ui| {
+                island_card(pal, 12).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.strong(*name);
+                        ui.label(
+                            RichText::new(if connected {
+                                t(lang, "已连接", "Connected")
+                            } else {
+                                t(lang, "未连接", "Not connected")
+                            })
+                            .color(if connected {
+                                pal.accent
+                            } else {
+                                pal.dim
+                            }),
+                        );
+                        if self.library_busy[i] {
+                            ui.spinner();
+                        }
+                    });
+                    ui.add_enabled_ui(!self.library_busy[i], |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.library_url[i])
+                                .desired_width(f32::INFINITY)
+                                .hint_text("https://music.example.com"),
+                        );
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 210.).max(100.);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.library_key[i])
+                                    .password(true)
+                                    .desired_width(w)
+                                    .hint_text(if i == 0 {
+                                        "OpenSubsonic API Key"
+                                    } else {
+                                        "Jellyfin Access Token"
+                                    }),
+                            );
+                            if pill_button(ui, pal, t(lang, "测试并保存", "Connect"), true)
+                                .clicked()
+                            {
+                                action = Some(true)
+                            }
+                            if connected
+                                && pill_button(ui, pal, t(lang, "断开", "Remove"), false).clicked()
+                            {
+                                action = Some(false)
+                            }
+                        });
+                    });
+                    if !self.library_result[i].is_empty() {
+                        ui.label(&self.library_result[i]);
+                    }
+                });
+            });
+            if let Some(add) = action {
+                let mut key = std::mem::take(&mut self.library_key[i]);
+                let url = if add {
+                    self.library_url[i].trim().to_owned()
+                } else {
+                    key.clear();
+                    String::new()
+                };
+                if add && (url.is_empty() || key.trim().is_empty()) {
+                    self.library_result[i] =
+                        t(lang, "请输入地址和访问密钥", "Enter server URL and key").into();
+                    continue;
+                }
+                self.library_busy[i] = true;
+                self.library_result[i].clear();
+                let tx = self.bg_tx.clone();
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    let res = crate::vault::change(i, &url, &key);
+                    let _ = tx.send(BgMsg::Library(i, res));
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
     fn render_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
         let lang = self.lang();
         let tr = |zh, en| t(lang, zh, en);
@@ -2734,6 +2846,7 @@ impl MusicApp {
                     self.update_notice = false;
                     self.persist();
                 }
+                self.library_settings(ui, pal, ctx);
                 let mut language = (lang == Lang::En) as usize;
                 setting_row(ui, pal, tr("语言", "Language"), "", |ui| {
                     segments(ui, pal, &mut language, &["简体中文", "English"], 89.)

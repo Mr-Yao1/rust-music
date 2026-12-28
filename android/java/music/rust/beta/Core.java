@@ -9,7 +9,7 @@ final class Core {
  private static native String invoke(String body);
  static final ExecutorService io=Executors.newFixedThreadPool(4);
  static final ExecutorService audio=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(1),new ThreadPoolExecutor.DiscardOldestPolicy());
- static void init(Context c){call("init",c.getFilesDir().getAbsolutePath(),0);}
+ static void init(Context c){call("init",c.getFilesDir().getAbsolutePath(),0);LibraryVault.restore(c);}
  static JSONObject obj(Object... kv){
   JSONObject o=new JSONObject();
   try{for(int i=0;i<kv.length;i+=2)o.put((String)kv[i],kv[i+1]);}catch(JSONException e){throw new IllegalArgumentException(e);}return o;

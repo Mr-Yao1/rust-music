@@ -96,9 +96,18 @@ public class Playback extends Service {
   });
   audio.execute(()->{
    if(live!=this||generation!=g)return;
-   JSONObject result=call("audio",track);
+   JSONObject resolved=call("audio",track);
+   if(resolved.optString("via").startsWith("备用")&&resolved.optString("uri").startsWith("content:")){
+    try(android.content.res.AssetFileDescriptor fd=getContentResolver().openAssetFileDescriptor(Uri.parse(resolved.optString("uri")),"r")){
+     if(fd==null)throw new java.io.IOException();
+    }catch(Exception e){
+     try{JSONObject retry=new JSONObject(track.toString());retry.put("skipLocal",true);resolved=call("audio",retry);}catch(Exception ignored){}
+    }
+   }
+   final JSONObject result=resolved;
    main.post(()->{
     if(g!=generation)return;
+    if(result.optString("via").startsWith("备用"))android.widget.Toast.makeText(this,result.optString("via"),android.widget.Toast.LENGTH_SHORT).show();
     if(result.has("error")){error(result.optString("error"));return;}
     try{
      MediaPlayer p=player=new MediaPlayer();
