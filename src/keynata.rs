@@ -75,6 +75,7 @@ fn track(row: &Value) -> Option<Track> {
             artist: NAME.into(),
             album: NAME.into(),
             duration_secs,
+            kugou: None,
             cover_url: None,
         },
         recording: Recording { url, origin: None },

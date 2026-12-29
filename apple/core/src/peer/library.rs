@@ -45,6 +45,7 @@ impl Item {
             artist: "共享曲库".into(),
             album: String::new(),
             duration_secs: self.seconds,
+            kugou: None,
             cover_url: None,
         }
     }

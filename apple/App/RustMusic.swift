@@ -182,10 +182,10 @@ struct Home: View {
                 Text("开放曲库").tag(4)
             }.labelsHidden().pickerStyle(.segmented)
                 .onChange(of:p.searchScope) { _ in p.search() }
-            if p.searchScope == 4 {
-                Text("独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            }
+            Text(p.searchScope == 4
+                ? "独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。"
+                : "搜索 5 个目录，播放取决于授权和可用音源。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }.disabled(p.searching).panel()
     }
     func choose(_ i:Int) {
@@ -290,6 +290,19 @@ struct Home: View {
         if reply.str("error").isEmpty { p.select("play",selectedIndex) }
         else { p.message = reply.str("error") }
     }
+    private func openOriginal(_ song:Object) {
+        let reply = Core.call("official_url",song)
+        let error = reply.str("error")
+        guard error.isEmpty else { p.message = error; return }
+        guard let url = URL(string:reply.str("url")), url.scheme == "https",
+              url.host?.isEmpty == false, url.user == nil else {
+            p.message = "这首歌没有可用的原平台链接"
+            return
+        }
+        openURL(url) { accepted in
+            if !accepted { p.message = "无法打开原平台，请检查默认浏览器" }
+        }
+    }
     @ViewBuilder func options(_ song:Object,_ idx:Int) -> some View {
         Button("播放"){p.select("play",idx)}
         if song.str("platform") != "Local" && song.str("platform") != "Open" {
@@ -299,6 +312,7 @@ struct Home: View {
                 choices = Core.call("sources",["song":song]).rows("rows").filter { $0.flag("enabled") && $0.flag("connected") }
                 showSources = true
             }
+            Button("在原平台打开"){openOriginal(song)}
         }
         Button(p.downloadLabel){p.download(song)}
         if p.list == "local" {Button("从本地列表移除",role:.destructive){p.change("remove",idx,"local")}}

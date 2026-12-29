@@ -39,7 +39,7 @@ fn direct_source(song: &Song, id: usize) -> bool {
 pub const COUNT: usize = 10;
 // Stable IDs are persisted and shared with the Java and Swift front ends.
 pub const NAMES: [&str; COUNT] = [
-    "默认在线解析",
+    "星海在线解析",
     "Internet Archive",
     "Wikimedia Commons",
     "Openverse",
@@ -511,8 +511,154 @@ pub fn rows(song: Option<&Song>) -> Vec<Row> {
         })
         .collect()
 }
+// Exercise only public API contracts. No device ID, account or track goes
+// into the test. Do not treat an HTML status page as resolver availability.
+fn endpoint_check(
+    index: usize,
+    json: &serde_json::Value,
+) -> Result<&'static str, super::super::Issue> {
+    use super::super::{check_code, Issue};
+    check_code(json)?;
+    match index {
+        0 if json["ip"]
+            .as_str()
+            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()) =>
+        {
+            Ok("会话接口可达")
+        }
+        // No song ID was submitted. A missing-parameter response proves only
+        // that we reached the handler, not that authentication will work.
+        1 if (json["code"] == 400 || json["code"] == "400")
+            && json["msg"].as_str().is_some_and(|m| {
+                m.to_ascii_lowercase().contains("songmid") || m.contains("hash")
+            }) =>
+        {
+            Ok("接口可达 · 未验证授权")
+        }
+        2 if json.is_array() => Ok("搜索接口可达"),
+        _ => Err(Issue::Invalid),
+    }
+}
+
+fn probe_online() -> Result<(), String> {
+    use super::super::{read_json, xinghai, Issue, GATEWAYS, XINGHAI_HOSTS};
+    let start = Instant::now();
+    let client = &*super::API;
+    let results = std::thread::scope(|scope| {
+        let requests = [
+            client
+                .get(xinghai::SESSION_URL)
+                .header("X-Client", xinghai::platform_client()),
+            client.get(XINGHAI_HOSTS[1]),
+            client.get(xinghai::GD).query(&[
+                ("types", "search"),
+                ("source", "netease"),
+                ("name", "rm_network_check"),
+                ("count", "1"),
+                ("pages", "1"),
+            ]),
+        ];
+        let jobs = requests.map(|request| {
+            scope.spawn(move || {
+                let now = Instant::now();
+                let result = read_json(request);
+                (result, now.elapsed())
+            })
+        });
+        jobs.map(|j| {
+            j.join()
+                .unwrap_or_else(|_| (Err(Issue::Invalid), start.elapsed()))
+        })
+    });
+    let mut errors = Vec::new();
+    let mut fastest = None;
+    for (index, (reply, elapsed)) in results.into_iter().enumerate() {
+        let name = ["星海聚合", "星海兼容", "星海 GD"][index];
+        let result = reply.and_then(|v| endpoint_check(index, &v));
+        let state = if index == 2 {
+            &*xinghai::GD_STATE
+        } else {
+            &GATEWAYS[index]
+        };
+        if let Ok(mut gateway) = state.lock() {
+            if result == Err(Issue::Http(429)) {
+                gateway.record(Some(Issue::Http(429)), Instant::now());
+            } else if result.is_ok() && gateway.settled.is_none_or(|t| t <= start) {
+                gateway.reachable(Instant::now());
+            }
+        }
+        let text = match result {
+            Ok(label) => {
+                fastest = Some(fastest.map_or(elapsed, |d: Duration| d.min(elapsed)));
+                label.to_owned()
+            }
+            Err(e) => {
+                let text = e.message();
+                errors.push(format!("{name} {text}"));
+                text
+            }
+        };
+        note(
+            name,
+            &format!("连接测试 · {text} · {} ms", elapsed.as_millis()),
+        );
+    }
+    let mut health = HEALTH.lock().unwrap();
+    let h = &mut health[0];
+    if let Some(delay) = fastest {
+        h.record(0, Outcome::Success, start, start + delay, true);
+        h.note = match errors.len() {
+            0 => "3/3 接口可达",
+            1 => "2/3 接口可达",
+            _ => "1/3 接口可达",
+        };
+        Ok(())
+    } else {
+        h.record(0, Outcome::Failed, start, Instant::now(), true);
+        Err(errors.join(" / "))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn online_probe_requires_expected_response_and_respects_denial() {
+    use super::super::Issue;
+    use serde_json::json;
+    assert!(endpoint_check(0, &json!({"ip":"192.0.2.1"})).is_ok());
+    assert!(endpoint_check(0, &json!({"ip":"not an IP"})).is_err());
+    assert!(endpoint_check(1, &json!({"code":400,"msg":"缺少 songmid 或 hash"})).is_ok());
+    assert!(endpoint_check(1, &json!({"code":400,"msg":"other"})).is_err());
+    assert!(endpoint_check(2, &json!([])).is_ok());
+    for i in 0..3 {
+        assert!(endpoint_check(i, &json!({"code":200})).is_err());
+        assert_eq!(
+            endpoint_check(i, &json!({"code":429})),
+            Err(Issue::Http(429))
+        );
+        assert_eq!(
+            endpoint_check(i, &json!({"code":403})),
+            Err(Issue::Restricted)
+        );
+    }
+}
+#[cfg(test)]
+#[test]
+#[ignore = "manual public connectivity check without requesting a recording"]
+fn live_online_interfaces() {
+    let r = probe_online();
+    eprintln!("{}", diagnostics(false));
+    eprintln!(
+        "summary: {}",
+        HEALTH.lock().unwrap()[0].label(Instant::now())
+    );
+    assert!(r.is_ok(), "{r:?}");
+}
+
 // Probe only service reachability, without sending a track, credentials or requesting audio.
 pub fn probe(i: usize) -> Result<(), String> {
+    if i == 0 {
+        return probe_online();
+    }
     if !connected(i) {
         return Err("请先连接曲库".into());
     }
@@ -522,11 +668,7 @@ pub fn probe(i: usize) -> Result<(), String> {
     } else {
         let c = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(if i == 0 {
-                super::super::RESOLVE_TIMEOUT
-            } else {
-                Duration::from_secs(5)
-            })
+            .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
             .user_agent(concat!(
                 "RustMusic/",
@@ -536,7 +678,6 @@ pub fn probe(i: usize) -> Result<(), String> {
             .build()
             .map_err(|_| "无法初始化网络")?;
         let endpoints: &[&str] = match i {
-            0 => &super::super::XINGHAI_HOSTS,
             1 => &["https://archive.org/advancedsearch.php"],
             2 => &["https://commons.wikimedia.org/w/api.php"],
             3 => &["https://api.openverse.org/v1/audio/"],
@@ -563,26 +704,13 @@ pub fn probe(i: usize) -> Result<(), String> {
                 .map(|job| job.join().map_err(|_| "测试任务异常"))
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        for (index, (response, elapsed)) in responses.into_iter().enumerate() {
-            let name = if i == 0 {
-                if index == 0 {
-                    "默认节点 1"
-                } else {
-                    "默认节点 2"
-                }
-            } else {
-                NAMES[i]
-            };
+        for (response, elapsed) in responses {
+            let name = NAMES[i];
             let state = match response {
                 Ok(response) => {
                     let status = response.status();
                     let reached = status.is_success() || status.as_u16() == 405;
                     ok |= reached;
-                    if i == 0 && reached {
-                        if let Ok(mut g) = super::super::GATEWAYS[index].lock() {
-                            g.reachable(Instant::now());
-                        }
-                    }
                     let text = format!("HTTP {}", status.as_u16());
                     if !reached {
                         problems.push(format!("{name} {text}"))
@@ -1032,6 +1160,7 @@ pub(super) mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let a = ResolvedAudio {
+                downloadable: true,
                 url: format!("http://{}/silent.wav", listener.local_addr().unwrap()),
                 via: "mock".into(),
                 format: "wav".into(),

@@ -698,6 +698,7 @@ mod tests {
         });
         (
             ResolvedAudio {
+                downloadable: true,
                 url,
                 via: "test".into(),
                 format: "wav".into(),

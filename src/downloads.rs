@@ -311,6 +311,7 @@ fn independent_downloads() {
         artist: "c/d".into(),
         album: String::new(),
         duration_secs: 2,
+        kugou: None,
         cover_url: None,
     };
     let dir = std::env::temp_dir().join(format!("rust-download-{}", std::process::id()));
@@ -329,5 +330,53 @@ fn independent_downloads() {
     assert_eq!(format_of(b"<html>error</html>"), None);
     fs::remove_file(a).unwrap();
     fs::remove_file(b).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn five_resolver_transfers_decode_and_save_on_windows() {
+    use rodio::Source;
+    let dir = std::env::temp_dir().join(format!(
+        "rustmusic-signal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    crate::resolver::verify_five_transfers(|song, download, data| {
+        let bytes = if download {
+            let path = save(
+                data,
+                Some(data.len() as u64),
+                &dir,
+                song,
+                Quality::Q320k,
+                Lang::Zh,
+                |_| {},
+            )
+            .unwrap();
+            let stored = fs::read(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(stored, data);
+            stored
+        } else {
+            data.to_vec()
+        };
+        let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(decoder.channels(), 1);
+        assert_eq!(decoder.sample_rate(), 8000);
+        let samples: Vec<_> = decoder.collect();
+        assert_eq!(samples.len(), 48000);
+        assert!(samples.iter().any(|v| *v > 100));
+        eprintln!(
+            "{:?} {} verified {} samples, {} bytes",
+            song.platform,
+            if download { "save" } else { "decode" },
+            samples.len(),
+            data.len()
+        );
+    });
     fs::remove_dir(dir).unwrap();
 }

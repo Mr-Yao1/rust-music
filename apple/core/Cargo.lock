@@ -1008,8 +1008,9 @@ dependencies = [
 
 [[package]]
 name = "rust-music-apple"
-version = "0.7.4"
+version = "0.7.7"
 dependencies = [
+ "base64 0.22.1",
  "reqwest",
  "ring",
  "serde",

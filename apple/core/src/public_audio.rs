@@ -282,6 +282,7 @@ fn same(s: &Song, title: &str, artist: &str, album: &str, duration: u64) -> bool
         artist: artist.into(),
         album: album.into(),
         duration_secs: duration,
+        kugou: None,
         cover_url: None,
         ..s.clone()
     };
@@ -810,6 +811,7 @@ mod tests {
             album: String::new(),
             platform: super::super::Platform::QQ,
             id: "test".into(),
+            kugou: None,
             cover_url: None,
         }
     }

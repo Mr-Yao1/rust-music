@@ -148,6 +148,7 @@ impl Server {
                 duration_secs: duration,
                 platform: Platform::Local,
                 id: String::new(),
+                kugou: None,
                 cover_url: None,
             },
             url,
@@ -163,7 +164,20 @@ impl Server {
             .iter()
             .filter_map(|v| {
                 let (candidate, url) = self.entry(v)?;
-                Some((score(s, &candidate)?, url.to_string()))
+                let rank = score(s, &candidate)?;
+                // A catalog may disambiguate similar releases by provider ID.
+                // The ID stays local and cannot override license or version checks.
+                let mut exact = false;
+                if let Some(ids) = v.get("platform_ids") {
+                    let ids = ids.as_object()?;
+                    let (code, id) = s.catalog_id()?;
+                    let other = ids.get(code)?.as_str()?;
+                    if other != id && !(code == "kg" && other.eq_ignore_ascii_case(id)) {
+                        return None;
+                    }
+                    exact = true;
+                }
+                Some(((exact, rank), url.to_string()))
             })
             .max_by_key(|v| v.0)
             .map(|v| v.1)
@@ -298,6 +312,7 @@ fn select(target: &Song, list: &Value, index: usize) -> Res<String> {
                 artist,
                 album: album.as_str().unwrap_or("").into(),
                 duration_secs: seconds,
+                kugou: None,
                 cover_url: None,
             };
             Some((score(target, &song)?, song.id))
@@ -495,6 +510,7 @@ mod tests {
             artist: "甲".into(),
             album: "原版".into(),
             duration_secs: 180,
+            kugou: None,
             cover_url: None,
         }
     }
@@ -565,6 +581,42 @@ mod tests {
                 .is_err());
         }
     }
+
+    #[test]
+    fn catalog_ids_disambiguate_but_never_override_rights_or_identity() {
+        let srv = Server::new(2, "https://example.invalid/library/list.json", "").unwrap();
+        let mut s = target();
+        for (platform, code, id) in [
+            (Platform::Kuwo, "kw", "123"),
+            (Platform::Netease, "wy", "567"),
+            (Platform::QQ, "tx", "0A0b"),
+            (Platform::Kugou, "kg", "AF000000000000000000000000000000"),
+            (Platform::Migu, "mg", "0000XYZ"),
+        ] {
+            s.platform = platform;
+            s.id = id.into();
+            let mut row = json!({"title":"测试","artist":"甲","duration":180,"license":"cc0","url":"exact.wav"});
+            row["platform_ids"] = json!({(code): id});
+            let mut no_id = row.clone();
+            no_id.as_object_mut().unwrap().remove("platform_ids");
+            no_id["url"] = json!("other.wav");
+            let pick = |r: &Value| srv.pick(&json!({"tracks":[r]}), &s);
+            assert!(srv
+                .pick(&json!({"tracks":[row,no_id]}), &s)
+                .unwrap()
+                .ends_with("/exact.wav"));
+            for mismatch in [json!("different"), json!(null), json!(42)] {
+                row["platform_ids"][code] = mismatch;
+                assert!(pick(&row).is_err());
+            }
+            row["platform_ids"][code] = json!(id);
+            row["artist"] = json!("乙");
+            assert!(pick(&row).is_err());
+            row["artist"] = json!("甲");
+            row["license"] = json!("personal");
+            assert!(pick(&row).is_err());
+        }
+    }
     #[test]
     fn custom_roundtrip_with_silent_local_fixture() {
         let (mut srv,t)=mock(2,vec![
@@ -583,6 +635,43 @@ mod tests {
         assert_eq!(bytes, super::super::tests::wav(6));
         assert_eq!(ext, "wav");
         t.join().unwrap();
+    }
+
+    #[test]
+    fn five_provider_ids_resolve_authorized_audio_on_loopback() {
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let ids = json!({"kw":"1200","tx":"00ABC","wy":"1201","kg":"0123456789abcdef0123456789abcdef","mg":"0001202"});
+        for (platform, code) in [
+            (Platform::Kuwo, "kw"),
+            (Platform::QQ, "tx"),
+            (Platform::Netease, "wy"),
+            (Platform::Kugou, "kg"),
+            (Platform::Migu, "mg"),
+        ] {
+            let mut s = target();
+            s.duration_secs = 6;
+            s.platform = platform;
+            s.id = ids[code].as_str().unwrap().to_ascii_uppercase();
+            let catalog = json!({"tracks":[{"title":"测试","artist":"甲","duration":6,"url":"test.wav","license":"personal","platform_ids":ids}]});
+            let wave = super::super::tests::wav(6);
+            let (mut server, worker) = mock(
+                2,
+                vec![
+                    ("test.json", 200, catalog.to_string().into_bytes()),
+                    ("test.wav", 200, wave.clone()),
+                ],
+            );
+            server.base = server.base.join("test.json").unwrap();
+            let (data, format) = server.fetch(&client, &s, None).unwrap();
+            assert_eq!(format, "wav");
+            assert_eq!(data, wave);
+            worker.join().unwrap();
+        }
     }
     #[test]
     fn keys_are_scoped() {

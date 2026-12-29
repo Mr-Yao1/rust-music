@@ -35,6 +35,16 @@ enum NavTab {
     Settings,
 }
 
+// Display order is independent of mobile search indices (Open remains index 4).
+const SEARCH_CATALOGS: [(Platform, SearchFilter); 6] = [
+    (Platform::Kuwo, SearchFilter::Kuwo),
+    (Platform::QQ, SearchFilter::QQ),
+    (Platform::Netease, SearchFilter::Netease),
+    (Platform::Kugou, SearchFilter::Kugou),
+    (Platform::Migu, SearchFilter::Migu),
+    (Platform::Open, SearchFilter::Open),
+];
+
 #[path = "peer_ui.rs"]
 mod peer_ui;
 enum BgMsg {
@@ -273,8 +283,8 @@ impl MusicApp {
         let selected_playlist = saved.playlists.first().map(|p| p.id.clone());
         let status_msg = t(
             lang,
-            "多源聚合就绪  ·  源一 · 源二 · 源三",
-            "Ready  ·  Src 1 · Src 2 · Src 3",
+            "可搜索 5 个音乐目录和开放曲库",
+            "Search 5 music catalogs or browse open catalogs",
         )
         .to_string();
 
@@ -866,23 +876,18 @@ impl MusicApp {
                         }
                         self.search_results = results;
                         let total = self.search_results.len();
-                        let counts = [
-                            (Platform::Kuwo, SearchFilter::Kuwo),
-                            (Platform::QQ, SearchFilter::QQ),
-                            (Platform::Netease, SearchFilter::Netease),
-                            (Platform::Open, SearchFilter::Open),
-                        ]
-                        .into_iter()
-                        .filter_map(|(platform, filter)| {
-                            let n = self
-                                .search_results
-                                .iter()
-                                .filter(|s| s.platform == platform)
-                                .count();
-                            (n > 0).then(|| format!("{} {n}", filter.label(lang)))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                        let counts = SEARCH_CATALOGS
+                            .into_iter()
+                            .filter_map(|(platform, filter)| {
+                                let n = self
+                                    .search_results
+                                    .iter()
+                                    .filter(|s| s.platform == platform)
+                                    .count();
+                                (n > 0).then(|| format!("{} {n}", filter.label(lang)))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
                         self.status_msg = match lang {
                             Lang::Zh => {
                                 format!("「{}」· 共 {total} 首（{counts}）", self.last_query)
@@ -1600,6 +1605,15 @@ impl MusicApp {
                                     ui.close_menu();
                                 }
                             });
+                            if ui
+                                .button(t(lang, "在原平台打开", "Open on original platform"))
+                                .clicked()
+                            {
+                                if let Err(message) = open_original(song, lang) {
+                                    self.error_msg = Some(message.to_owned());
+                                }
+                                ui.close_menu();
+                            }
                         }
                         if song.platform != Platform::Local || song.id.starts_with("peer://") {
                             let active = self.downloads.contains(&song.unique_key());
@@ -4120,14 +4134,9 @@ impl eframe::App for MusicApp {
                             });
                             ui.add_space(8.);
                             ui.horizontal_wrapped(|ui| {
-                                // Segmented source filter pills
-                                for f in [
-                                    SearchFilter::All,
-                                    SearchFilter::Kuwo,
-                                    SearchFilter::QQ,
-                                    SearchFilter::Netease,
-                                    SearchFilter::Open,
-                                ] {
+                                for f in std::iter::once(SearchFilter::All)
+                                    .chain(SEARCH_CATALOGS.map(|(_, filter)| filter))
+                                {
                                     let selected = self.search_filter == f;
                                     if seg_pill(ui, pal, selected, f.label(lang)).clicked() {
                                         self.search_filter = f;
@@ -4142,17 +4151,24 @@ impl eframe::App for MusicApp {
                                     }
                                 }
                             });
-                            if self.search_filter == SearchFilter::Open {
-                                ui.label(
-                                    RichText::new(t(
-                                        lang,
-                                        "ccMixter 的独立音乐、美国国会图书馆的历史录音与 Keynata Commons 的 CC0 生成器乐",
-                                        "Independent music from ccMixter, Library of Congress recordings and CC0 generated instrumentals from Keynata Commons",
-                                    ))
-                                    .size(12.)
-                                    .color(pal.dim),
-                                );
-                            }
+                            let hint = match self.search_filter {
+                                SearchFilter::Open => t(
+                                    lang,
+                                    "ccMixter 的独立音乐、美国国会图书馆的历史录音与 Keynata Commons 的 CC0 生成器乐",
+                                    "Independent music from ccMixter, Library of Congress recordings and CC0 generated instrumentals from Keynata Commons",
+                                ),
+                                SearchFilter::All => t(
+                                    lang,
+                                    "搜索 5 个目录，播放取决于授权和可用音源。",
+                                    "Search 5 catalogs. Playback depends on licensing and source availability.",
+                                ),
+                                _ => t(
+                                    lang,
+                                    "播放取决于授权和可用音源。",
+                                    "Playback depends on licensing and source availability.",
+                                ),
+                            };
+                            ui.label(RichText::new(hint).size(12.).color(pal.dim));
                             ui.add_space(12.);
                         }
                         if let Some((msg, dir)) = self.download_notice.clone() {
@@ -4816,9 +4832,35 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals_of(theme, visuals);
 }
 
+fn open_original(song: &Song, lang: Lang) -> Result<(), &'static str> {
+    use windows::{
+        core::{w, HSTRING},
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+
+    let Some(url) = song.official_url().filter(|u| u.starts_with("https://")) else {
+        return Err(t(
+            lang,
+            "这首歌没有可用的原平台链接",
+            "No original platform link is available for this track",
+        ));
+    };
+    // Pass the model's allowlisted URL directly to the registered HTTPS handler.
+    let page = HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
+    if result.0 <= 32 {
+        return Err(t(
+            lang,
+            "无法打开原平台，请检查默认浏览器",
+            "Could not open the original platform. Check your default browser.",
+        ));
+    }
+    Ok(())
+}
+
 fn source_label(lang: Lang, row: &resolver::sources::Row) -> &'static str {
     match row.id {
-        0 => t(lang, "默认在线解析", "Online"),
+        0 => t(lang, "星海在线解析", "Xinghai"),
         6 => t(lang, "自定义 HTTPS 曲库", "Custom HTTPS library"),
         _ => row.name,
     }
@@ -4832,6 +4874,7 @@ fn source_status(lang: Lang, detail: &str) -> String {
         .replace("冷却中", "Cooling down")
         .replace(" 秒", " s")
         .replace("连接正常", "Reachable")
+        .replace("接口可达", "endpoints reachable")
         .replace("目录可达", "Catalog reachable")
         .replace("连接失败", "Unavailable")
         .replace("播放可用", "Ready")
@@ -4858,6 +4901,8 @@ fn badge(ui: &mut egui::Ui, p: Platform, lang: Lang) {
         Platform::Local => Color32::from_rgb(92, 119, 200),
         Platform::QQ => Color32::from_rgb(38, 178, 106),
         Platform::Netease => Color32::from_rgb(224, 65, 65),
+        Platform::Kugou => Color32::from_rgb(43, 137, 220),
+        Platform::Migu => Color32::from_rgb(156, 99, 215),
         Platform::Open => Color32::from_rgb(20, 153, 144),
     };
     egui::Frame::new()
@@ -4885,6 +4930,12 @@ fn right_click_offers_download_and_waits_for_selection() {
 }
 
 #[test]
+fn additional_catalogs_offer_source_selection_and_download() {
+    verify_download_menu(Platform::Kugou);
+    verify_download_menu(Platform::Migu);
+}
+
+#[test]
 fn open_recording_can_be_downloaded_but_not_switched() {
     verify_download_menu(Platform::Open);
 }
@@ -4904,6 +4955,7 @@ fn verify_download_menu(platform: Platform) {
         artist: "Artist".into(),
         album: String::new(),
         duration_secs: 30,
+        kugou: None,
         cover_url: None,
     }];
     let mut frame = |pos: egui::Pos2, button: PointerButton, pressed: Option<bool>| {
@@ -4933,9 +4985,11 @@ fn verify_download_menu(platform: Platform) {
     let out = frame(pos, PointerButton::Secondary, None);
     let mut point = None;
     let mut can_switch = false;
+    let mut can_open_original = false;
     for shape in out.shapes {
         if let egui::Shape::Text(t) = shape.shape {
             can_switch |= t.galley.text().contains("切换音源");
+            can_open_original |= t.galley.text().contains("在原平台打开");
             if t.galley.text().contains("下载歌曲") {
                 point = Some(t.pos + t.galley.size() * 0.5);
             }
@@ -4943,6 +4997,7 @@ fn verify_download_menu(platform: Platform) {
     }
     assert!(rx.try_recv().is_err());
     assert_eq!(can_switch, platform != Platform::Open);
+    assert_eq!(can_open_original, platform != Platform::Open);
     let menu = point.expect("download menu missing");
     for down in [None, Some(true), Some(false)] {
         let _ = frame(menu, PointerButton::Primary, down);

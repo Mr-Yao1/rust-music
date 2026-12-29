@@ -63,27 +63,38 @@ fn candidate(song: &Song, dest: Platform) -> Option<Song> {
     crate::search::matched_candidate(song, dest, score)
 }
 
-fn catalog_order(song: &Song) -> [Platform; 2] {
-    let mut order = [Platform::Kuwo, Platform::Netease];
-    let alt = song.platform == Platform::Netease
-        || (song.platform == Platform::QQ && public_mesh::prefer_alt_catalog());
-    if alt {
-        order.reverse()
-    }
-    if song.platform == Platform::QQ
-        && crate::search::cached_candidate(song, order[0], score).is_none()
-        && crate::search::cached_candidate(song, order[1], score).is_some()
+fn aggregate_paused() -> bool {
+    super::GATEWAYS
+        .iter()
+        .all(|m| m.lock().is_ok_and(|g| g.blocked(Instant::now()).is_some()))
+}
+fn catalog_order(song: &Song) -> [Platform; 4] {
+    let mut choices = [
+        Platform::Kuwo,
+        Platform::Netease,
+        Platform::QQ,
+        Platform::Kugou,
+        Platform::Migu,
+    ];
+    // Prefer an independent backend and an already-matched recording.
+    if song.platform == Platform::Kuwo
+        || (song.platform != Platform::Netease && public_mesh::prefer_alt_catalog())
     {
-        order.reverse();
+        choices.swap(0, 1);
     }
-    order
+    choices.sort_by_cached_key(|p| {
+        (
+            *p == song.platform,
+            crate::search::cached_candidate(song, *p, score).is_none(),
+        )
+    });
+    [choices[0], choices[1], choices[2], choices[3]]
 }
 
-// Only for tracks which require a cross-catalogue match on BOTH routes.
 // Stagger metadata searches, never the authenticated playback requests.
 // A slow first search must not block a usable second match or a track change.
-fn cross_lookup<T>(
-    order: [Platform; 2],
+fn cross_lookup<T, const N: usize>(
+    order: [Platform; N],
     active: &dyn Fn() -> bool,
     lookup: impl Fn(Platform) -> Option<Song> + Send + Sync + 'static,
     mut use_candidate: impl FnMut(&Song) -> Result<Option<T>, String>,
@@ -145,34 +156,22 @@ fn resolve(
     r: Route,
     pass: &mut super::GatewayPass,
 ) -> super::Resolution {
+    pass.sent = false;
+    s.catalog_id().ok_or(Issue::Missing)?;
     match (s.platform, r) {
+        (Platform::Netease, Route::Primary) => super::xinghai::gd(client, s, q, pass),
         (Platform::Kuwo, Route::Secondary) => resolve_kuwo_anti(client, &s.id),
-        (Platform::Kuwo, Route::Primary) => request_xinghai(
-            client,
-            pass,
-            &[
-                ("source", "kw".into()),
-                ("name", s.title.clone()),
-                ("singer", s.artist.clone()),
-                ("songmid", s.id.clone()),
-                ("albumName", s.album.clone()),
-                ("quality", q.as_str().into()),
-            ],
-        ),
-        (Platform::Netease, Route::Primary) => request_xinghai(
-            client,
-            pass,
-            &[
-                ("source", "netease".into()),
-                ("songmid", s.id.clone()),
-                ("quality", q.as_str().into()),
-            ],
-        ),
+        (_, Route::Primary) | (Platform::Netease, Route::Secondary) => {
+            let params = super::xinghai::params(s, q)?;
+            request_xinghai(client, pass, &params)
+        }
         _ => Err(Issue::Missing),
     }
 }
 #[derive(Serialize, Deserialize)]
 struct Verified {
+    #[serde(default)]
+    downloadable: bool,
     source: Song,
     route: Route,
     quality: Quality,
@@ -180,7 +179,7 @@ struct Verified {
     digest: Vec<u8>,
 }
 fn valid_choice(target: &Song, s: &Song) -> bool {
-    if !matches!(s.platform, Platform::Kuwo | Platform::Netease) {
+    if s.catalog_id().is_none() || target.catalog_id().is_none() {
         return false;
     }
     if target.platform == s.platform {
@@ -209,43 +208,55 @@ fn routes<T>(
         tried.push((s.unique_key(), r));
         attempt(s, r)
     };
-    if let Some(v) = preferred {
-        if let Some(result) = run(&v.source, v.route)? {
+    if !active() {
+        return Err("已切换歌曲".into());
+    }
+    if let Some(v) = preferred.filter(|v| v.source.platform == song.platform) {
+        if let Some(result) = run(song, v.route)? {
             return Ok(Some(result));
         }
     }
-    let order = catalog_order(song);
+    // A direct identifier never waits for a title search on another service.
     let mut use_candidate = |s: &Song| {
+        if !active() {
+            return Err("已切换歌曲".into());
+        }
         if let Some(result) = run(s, Route::Primary)? {
             return Ok(Some(result));
         }
-        if s.platform == Platform::Kuwo {
+        if matches!(s.platform, Platform::Kuwo | Platform::Netease) && active() {
             return run(s, Route::Secondary);
         }
         Ok(None)
     };
-    if song.platform == Platform::QQ
-        && crate::search::cached_candidate(song, order[0], score).is_none()
+    if let Some(result) = use_candidate(song)? {
+        return Ok(Some(result));
+    }
+    if let Some(v) =
+        preferred.filter(|v| v.source.platform != song.platform && valid_choice(song, &v.source))
     {
-        let s = song.clone();
-        return cross_lookup(
-            order,
-            active,
-            move |dest| candidate(&s, dest),
-            use_candidate,
-        );
-    }
-    for dest in order {
-        if !active() {
-            return Err("已切换歌曲".into());
+        if let Some(result) = use_candidate(&v.source)? {
+            return Ok(Some(result));
         }
-        if let Some(s) = candidate(song, dest) {
-            if let Some(v) = use_candidate(&s)? {
-                return Ok(Some(v));
+    }
+    if !active() {
+        return Err("已切换歌曲".into());
+    }
+    sources::note("星海在线解析", "原平台未取得可用录音，自动匹配其他来源");
+    let order = catalog_order(song);
+    let unavailable = aggregate_paused();
+    let s = song.clone();
+    cross_lookup(
+        order,
+        active,
+        move |dest| {
+            if unavailable && !matches!(dest, Platform::Kuwo | Platform::Netease) {
+                return None;
             }
-        }
-    }
-    Ok(None)
+            candidate(&s, dest)
+        },
+        use_candidate,
+    )
 }
 const MAX: u64 = 160 * 1024 * 1024;
 fn inspect(bytes: Vec<u8>, expected: u64) -> Result<(Vec<u8>, &'static str), String> {
@@ -428,30 +439,66 @@ fn retry<T>(start: Instant, mut run: impl FnMut() -> Result<T, Failure>) -> Resu
     }
     first
 }
-static API: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
-    crate::search::http_with_connect_timeout(super::RESOLVE_TIMEOUT.as_secs(), 3)
-});
+fn online_client(timeout: u64, media: bool) -> Client {
+    use reqwest::redirect::Policy;
+    let policy = if media {
+        Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && super::xinghai::public_media(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    } else {
+        Policy::none()
+    };
+    Client::builder()
+        .connect_timeout(if media {
+            Duration::from_secs(5)
+        } else {
+            super::RESOLVE_CONNECT
+        })
+        .timeout(Duration::from_secs(timeout))
+        .redirect(policy)
+        .referer(false)
+        .user_agent(super::xinghai::CLIENT)
+        .build()
+        .expect("online client")
+}
+pub(super) static API: std::sync::LazyLock<Client> =
+    std::sync::LazyLock::new(|| online_client(super::RESOLVE_TIMEOUT.as_secs(), false));
 static PLAY_MEDIA: std::sync::LazyLock<Client> =
-    std::sync::LazyLock::new(|| crate::search::http_with_connect_timeout(45, 5));
+    std::sync::LazyLock::new(|| online_client(45, true));
 static DOWNLOAD_MEDIA: std::sync::LazyLock<Client> =
-    std::sync::LazyLock::new(|| crate::search::http_with_connect_timeout(180, 5));
+    std::sync::LazyLock::new(|| online_client(180, true));
 fn obtain(
     song: &Song,
     q: Quality,
     preferred: Option<&Verified>,
     work: Option<&sources::Work>,
 ) -> Result<(Vec<u8>, Verified, String), sources::Problem> {
-    use sources::{Outcome, Problem};
-    let mut neutral = false;
-    let mut mismatch = None;
-    let api = API.clone();
-    let active = || work.is_none_or(sources::Work::active);
-    let mut pass = super::GatewayPass::new(&active);
     let media: &Client = if work.is_some_and(|w| w.generation == 0) {
         &DOWNLOAD_MEDIA
     } else {
         &PLAY_MEDIA
     };
+    obtain_with(song, q, preferred, work, media, |s, q, r, pass| {
+        resolve(&API, s, q, r, pass)
+    })
+}
+fn obtain_with(
+    song: &Song,
+    q: Quality,
+    preferred: Option<&Verified>,
+    work: Option<&sources::Work>,
+    media: &Client,
+    mut solve: impl FnMut(&Song, Quality, Route, &mut super::GatewayPass) -> super::Resolution,
+) -> Result<(Vec<u8>, Verified, String), sources::Problem> {
+    use sources::{Outcome, Problem};
+    let mut neutral = false;
+    let mut mismatch = None;
+    let active = || work.is_none_or(sources::Work::active);
+    let mut pass = super::GatewayPass::new(&active);
     if let Some(w) = work.filter(|w| w.generation != 0) {
         if let Some(hit) = prewarm::consume(song, q, w, media)? {
             return Ok(hit);
@@ -467,13 +514,13 @@ fn obtain(
         if start.elapsed().as_secs() > 75 {
             return Err("播放请求超时，请稍后重试".into());
         }
-        let label = if r == Route::Secondary {
-            "备用通道 B"
-        } else {
-            "默认通道 A"
+        let label = match (s.platform, r) {
+            (Platform::Kuwo, Route::Secondary) => "备用通道 B",
+            (Platform::Netease, Route::Primary) => "星海 · GD",
+            _ => "星海 · 聚合",
         };
         let began = Instant::now();
-        let resolved = resolve(&api, s, q, r, &mut pass);
+        let resolved = solve(s, q, r, &mut pass);
         if !active() {
             return Err("已切换歌曲".into());
         }
@@ -486,6 +533,11 @@ fn obtain(
             public_mesh::catalog_sample(s.platform, outcome, began);
         }
         let a = match resolved {
+            Ok(v) if !v.downloadable && work.is_some_and(|w| w.generation == 0) => {
+                sources::note(label, "该来源仅可播放，继续检查其他授权来源");
+                error = Some("该来源未授权下载".into());
+                return Ok(None);
+            }
             Ok(v) => v,
             Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => {
                 neutral = matches!(e, Issue::Restricted | Issue::Storage);
@@ -494,7 +546,12 @@ fn obtain(
             Err(e) => {
                 sources::note(
                     label,
-                    &format!("{} · {} ms", e.message(), began.elapsed().as_millis()),
+                    &format!(
+                        "{} · {} · {} ms",
+                        s.platform.short(),
+                        e.message(),
+                        began.elapsed().as_millis()
+                    ),
                 );
                 if e != Issue::Missing {
                     issue = e;
@@ -505,7 +562,8 @@ fn obtain(
         sources::note(
             label,
             &format!(
-                "取得地址 · 本次解析 {} ms · 含匹配共 {} ms",
+                "{} · 取得地址 · 本次解析 {} ms · 含匹配共 {} ms",
+                s.platform.short(),
                 began.elapsed().as_millis(),
                 start.elapsed().as_millis()
             ),
@@ -523,10 +581,12 @@ fn obtain(
                 return Err("播放权限受限或请求过于频繁".into());
             }
             Err(Failure::Transient) => {
+                sources::note(label, "传输中断，继续尝试其他来源");
                 error = Some("音频传输中断".to_string());
                 return Ok(None);
             }
             Err(Failure::Invalid(e)) => {
+                sources::note(label, &e);
                 error = Some(e);
                 return Ok(None);
             }
@@ -555,6 +615,7 @@ fn obtain(
             }
         };
         if work.is_some_and(|w| w.flac_only) && ext != "flac" {
+            sources::note(label, "音质不符，继续寻找 FLAC 原文件");
             error = Some("未提供 FLAC 原文件".to_string());
             return Ok(None);
         }
@@ -564,6 +625,7 @@ fn obtain(
         let mut source = s.clone();
         source.cover_url = None;
         let v = Verified {
+            downloadable: a.downloadable,
             source,
             route: r,
             quality: q,
@@ -622,7 +684,7 @@ fn checked_download(song: &Song, q: Quality) -> Option<Vec<u8>> {
     let key = stem(song, q);
     let record = dir.with_file_name("verified").join(format!("{key}.json"));
     let v = lookup(&record, song, q)?;
-    if q == Quality::Flac && v.ext != "flac" {
+    if !v.downloadable || (q == Quality::Flac && v.ext != "flac") {
         return None;
     }
     let p = dir.join(format!("{key}.{}", v.ext));
@@ -790,9 +852,11 @@ pub fn fetch_with_library(
     if let Some(hit) = &backup {
         if !manual
             && (plan.first() != Some(&0)
-                || super::GATEWAYS
-                    .iter()
-                    .all(|m| m.lock().is_ok_and(|g| g.blocked(Instant::now()).is_some())))
+                || (aggregate_paused()
+                    && (song.platform != Platform::Netease
+                        || super::xinghai::GD_STATE
+                            .lock()
+                            .is_ok_and(|g| g.blocked(Instant::now()).is_some()))))
         {
             return Ok(hit.clone());
         }
@@ -800,9 +864,6 @@ pub fn fetch_with_library(
         plan.truncate(1);
     }
     let track = song.clone();
-    if song.platform == Platform::QQ && plan.contains(&0) {
-        sources::note("默认在线解析", "该曲目需要跨曲库匹配同一录音")
-    }
     let result = sources::race(&plan, generation, manual, move |id, work| {
         if id == 0 {
             let (bytes, verified, via) = obtain(&track, q, preferred.as_ref(), Some(work))?;
@@ -876,6 +937,7 @@ mod tests {
             title: "样本".into(),
             album: "录音".into(),
             duration_secs: 180,
+            kugou: None,
             cover_url: None,
         }
     }
@@ -987,6 +1049,7 @@ mod tests {
         local.artist = "其他歌手".into();
         assert!(local_match(&s, &[local]).is_none());
         let meta = Verified {
+            downloadable: true,
             source: s.clone(),
             route: Route::Primary,
             quality: q,
@@ -1039,6 +1102,7 @@ mod tests {
             env!("CARGO_PKG_NAME")
         ));
         let v = Verified {
+            downloadable: true,
             source: s.clone(),
             route: Route::Secondary,
             quality: q,
@@ -1082,3 +1146,7 @@ mod tests {
         assert_eq!(n, 3);
     }
 }
+
+#[cfg(test)]
+#[path = "xinghai_tests.rs"]
+pub(crate) mod xinghai_tests;

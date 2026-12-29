@@ -29,6 +29,7 @@ fn track(path: PathBuf) -> Option<Song> {
         artist: "本地音乐".into(),
         album: String::new(),
         duration_secs: 0,
+        kugou: None,
         cover_url: None,
     };
     use symphonia::core::{io::MediaSourceStream, meta::StandardTagKey, probe::Hint};
@@ -265,6 +266,14 @@ mod tests {
         assert_eq!(
             include_bytes!("prewarm.rs"),
             include_bytes!("../apple/core/src/prewarm.rs")
+        );
+        assert!(
+            include_bytes!("search_more.rs").as_slice()
+                == include_bytes!("../android/src/search_more.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("search_more.rs").as_slice()
+                == include_bytes!("../apple/core/src/search_more.rs").as_slice()
         );
         assert!(
             include_bytes!("keynata.rs").as_slice()

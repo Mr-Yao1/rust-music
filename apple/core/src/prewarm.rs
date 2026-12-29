@@ -111,7 +111,7 @@ impl Next {
         // Direct-only catalogues and local files must never reach the gateway.
         if !matches!(
             song.platform,
-            Platform::Kuwo | Platform::Netease | Platform::QQ
+            Platform::Kuwo | Platform::Netease | Platform::QQ | Platform::Kugou | Platform::Migu
         ) || song.id.is_empty()
             || song.unique_key() == queue[i].unique_key()
         {
@@ -266,7 +266,7 @@ fn prepare(job: &Job, active: &dyn Fn() -> bool) -> Option<Entry> {
         let source = if let Some(v) = verified {
             v.source
         } else {
-            candidate(song, catalog_order(song)[0])?
+            song.clone()
         };
         if !active() || !valid_choice(song, &source) {
             return None;
@@ -348,6 +348,7 @@ fn consume_with(
             source.cover_url = None;
             let via = format!("{} · {} · {ext}", source.platform.short(), e.audio.via);
             let v = Verified {
+                downloadable: e.audio.downloadable,
                 source,
                 route: Route::Primary,
                 quality: q,
@@ -383,6 +384,7 @@ mod tests {
             at,
             head: None,
             audio: ResolvedAudio {
+                downloadable: true,
                 url: "http://127.0.0.1/unused".into(),
                 via: "test".into(),
                 format: "wav".into(),

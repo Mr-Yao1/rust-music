@@ -33,6 +33,14 @@ const MAX_METADATA: usize = 768;
 struct Recent(VecDeque<(Instant, Arc<[Song]>)>);
 static RECENT: Mutex<Recent> = Mutex::new(Recent(VecDeque::new()));
 
+#[cfg(test)]
+pub(crate) fn seed_fixture(songs: &[Song]) {
+    RECENT
+        .lock()
+        .unwrap()
+        .retain_batch(&[songs], Instant::now());
+}
+
 fn metadata(song: &Song) -> Option<Song> {
     let fields = [&song.id, &song.title, &song.artist, &song.album];
     if matches!(song.platform, Platform::Local | Platform::Open)
@@ -51,6 +59,7 @@ fn metadata(song: &Song) -> Option<Song> {
         artist: song.artist.clone(),
         album: song.album.clone(),
         duration_secs: song.duration_secs,
+        kugou: song.kugou.clone(),
         cover_url: None,
     })
 }
@@ -91,7 +100,7 @@ fn lookup(
     search: impl FnOnce() -> Vec<Song>,
 ) -> Option<Song> {
     if matches!(song.platform, Platform::Local | Platform::Open)
-        || !matches!(dest, Platform::Kuwo | Platform::Netease)
+        || matches!(dest, Platform::Local | Platform::Open)
     {
         return None;
     }
@@ -138,60 +147,111 @@ pub(crate) fn matched_candidate(
 ) -> Option<Song> {
     lookup(&RECENT, song, dest, score, || {
         let q = format!("{} {}", song.title, song.artist);
-        match dest {
-            Platform::Kuwo => search_kuwo(&q, 10),
-            Platform::Netease => search_netease(&q, 10),
-            _ => Vec::new(),
-        }
+        search_one(dest, &q, 10)
     })
 }
 
-/// Search across selected platforms concurrently, then interleave and deduplicate softly.
-pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) -> Vec<Song> {
-    let q = query.trim().to_string();
-    if q.is_empty() {
-        return Vec::new();
+#[path = "search_more.rs"]
+mod search_more;
+
+const DIRECTORIES: [Platform; 5] = [
+    Platform::Kuwo,
+    Platform::QQ,
+    Platform::Netease,
+    Platform::Kugou,
+    Platform::Migu,
+];
+fn search_one(p: Platform, query: &str, limit: usize) -> Vec<Song> {
+    match p {
+        Platform::Kuwo => search_kuwo(query, limit),
+        Platform::QQ => search_qq(query, limit),
+        Platform::Netease => search_netease(query, limit),
+        Platform::Kugou => search_more::kugou(query, limit),
+        Platform::Migu => search_more::migu(query, limit),
+        Platform::Open | Platform::Local => Vec::new(),
     }
+}
 
-    let (want_kw, want_qq, want_wy) = match filter {
-        SearchFilter::Open => return crate::resolver::sources::search_open(&q, limit_per_platform),
-        SearchFilter::All => (true, true, true),
-        SearchFilter::Kuwo => (true, false, false),
-        SearchFilter::QQ => (false, true, false),
-        SearchFilter::Netease => (false, false, true),
-    };
-
-    let q_kw = q.clone();
-    let q_qq = q.clone();
-    let q_wy = q;
-
-    let h_kw = want_kw.then(|| thread::spawn(move || search_kuwo(&q_kw, limit_per_platform)));
-    let h_qq = want_qq.then(|| thread::spawn(move || search_qq(&q_qq, limit_per_platform)));
-    let h_wy = want_wy.then(|| thread::spawn(move || search_netease(&q_wy, limit_per_platform)));
-
-    let kw = h_kw.and_then(|h| h.join().ok()).unwrap_or_default();
-    let qq = h_qq.and_then(|h| h.join().ok()).unwrap_or_default();
-    let wy = h_wy.and_then(|h| h.join().ok()).unwrap_or_default();
-
-    if let Ok(mut recent) = RECENT.lock() {
-        recent.retain_batch(&[&kw, &qq, &wy], Instant::now());
+// One slow directory must not hold back results from the others. Keep the
+// reply channel private to this query: a late worker cannot replace a newer search.
+fn combined(
+    query: &str,
+    limit: usize,
+    budget: Duration,
+    run: impl Fn(Platform, &str, usize) -> Vec<Song> + Send + Sync + 'static,
+) -> [Vec<Song>; 5] {
+    let deadline = Instant::now() + budget;
+    let (send, rx) = std::sync::mpsc::channel();
+    let run = Arc::new(run);
+    let mut lists = std::array::from_fn(|_| Vec::new());
+    for (i, p) in DIRECTORIES.into_iter().enumerate() {
+        let send = send.clone();
+        let query = query.to_owned();
+        let run = run.clone();
+        let _ = thread::Builder::new()
+            .name(format!("catalog-{}", p.cache_prefix()))
+            .spawn(move || {
+                let rows = run(p, &query, limit);
+                let _ = send.send((i, rows));
+            });
     }
+    drop(send);
+    while let Ok((i, mut songs)) =
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        songs.retain(|song| song.platform == DIRECTORIES[i] && !song.id.is_empty());
+        songs.truncate(limit);
+        lists[i] = songs;
+    }
+    lists
+}
 
-    // Interleave results so users see Kuwo + QQ + NetEase side by side at the top
-    let mut out = Vec::with_capacity(kw.len() + qq.len() + wy.len());
+fn interleave(lists: [Vec<Song>; 5]) -> Vec<Song> {
     let mut seen = HashSet::new();
-    let max_len = kw.len().max(qq.len()).max(wy.len());
-    for i in 0..max_len {
-        for list in [&kw, &qq, &wy] {
-            if let Some(song) = list.get(i) {
-                let key = song.unique_key();
-                if seen.insert(key) {
-                    out.push(song.clone());
+    let mut out = Vec::new();
+    let mut iters = lists.map(Vec::into_iter);
+    loop {
+        let mut finished = true;
+        for iter in &mut iters {
+            if let Some(song) = iter.next() {
+                finished = false;
+                if seen.insert(song.unique_key()) {
+                    out.push(song);
                 }
             }
         }
+        if finished {
+            break;
+        }
     }
     out
+}
+
+pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) -> Vec<Song> {
+    let q = query.trim();
+    let limit = limit_per_platform.min(50);
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let single = match filter {
+        SearchFilter::Open => return crate::resolver::sources::search_open(q, limit),
+        SearchFilter::All => None,
+        SearchFilter::Kuwo => Some(Platform::Kuwo),
+        SearchFilter::QQ => Some(Platform::QQ),
+        SearchFilter::Netease => Some(Platform::Netease),
+        SearchFilter::Kugou => Some(Platform::Kugou),
+        SearchFilter::Migu => Some(Platform::Migu),
+    };
+    if let Some(platform) = single {
+        let mut rows = search_one(platform, q, limit);
+        rows.truncate(limit);
+        return rows;
+    }
+    let lists = combined(q, limit, Duration::from_secs(5), search_one);
+    if let Ok(mut recent) = RECENT.lock() {
+        recent.retain_batch(&lists.each_ref().map(Vec::as_slice), Instant::now());
+    }
+    interleave(lists)
 }
 
 pub fn search_kuwo(query: &str, limit: usize) -> Vec<Song> {
@@ -276,6 +336,7 @@ pub fn search_kuwo(query: &str, limit: usize) -> Vec<Song> {
                 artist,
                 album,
                 duration_secs,
+                kugou: None,
                 cover_url,
             })
         })
@@ -357,6 +418,7 @@ pub fn search_qq(query: &str, limit: usize) -> Vec<Song> {
                 artist,
                 album,
                 duration_secs,
+                kugou: None,
                 cover_url,
             })
         })
@@ -424,6 +486,7 @@ pub fn search_netease(query: &str, limit: usize) -> Vec<Song> {
                 artist,
                 album,
                 duration_secs,
+                kugou: None,
                 cover_url,
             })
         })
@@ -479,6 +542,7 @@ mod tests {
             artist: "甲".into(),
             album: "录音".into(),
             duration_secs: 60,
+            kugou: None,
             cover_url: Some("https://example.invalid/cover".into()),
         }
     }
@@ -488,6 +552,75 @@ mod tests {
         (a.title == b.title && a.artist == b.artist && a.album == b.album && d <= 3).then(|| 3 - d)
     }
 
+    #[test]
+    fn five_directories_keep_distinct_ids_and_a_stable_result_order() {
+        let results = combined("example", 2, Duration::from_secs(2), |p, q, n| {
+            assert_eq!((q, n), ("example", 2));
+            vec![song(p, "same"), song(p, "same"), song(p, "discard")]
+        });
+        let ordered = interleave(results);
+        assert_eq!(
+            ordered.iter().map(|s| s.platform).collect::<Vec<_>>(),
+            DIRECTORIES
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .map(Song::cache_stem)
+                .collect::<HashSet<_>>()
+                .len(),
+            5
+        );
+        for p in [Platform::Kugou, Platform::Migu] {
+            let s = song(p, "new");
+            let mut recent = Recent::default();
+            recent.retain_batch(
+                &[
+                    std::slice::from_ref(&s),
+                    &[song(Platform::Netease, "other")],
+                ],
+                Instant::now(),
+            );
+            assert_eq!(
+                lookup(
+                    &Mutex::new(recent),
+                    &s,
+                    Platform::Netease,
+                    score,
+                    || panic!("unnecessary request")
+                )
+                .unwrap()
+                .id,
+                "other"
+            );
+        }
+    }
+    #[test]
+    fn one_missing_directory_does_not_break_the_other_four() {
+        let results = combined("test", 2, Duration::from_secs(2), |p, _, _| {
+            if p == Platform::Migu {
+                vec![]
+            } else {
+                vec![song(p, "one"), song(p, "two")]
+            }
+        });
+        assert_eq!(interleave(results).len(), 8);
+        assert!(search_all("  ", SearchFilter::All, 2).is_empty());
+        assert!(search_all("test", SearchFilter::Migu, 0).is_empty());
+    }
+    #[test]
+    #[ignore = "metadata only, requires access to all five public catalogues"]
+    fn live_five_catalogues_metadata() {
+        let songs = search_all("钢琴", SearchFilter::All, 10);
+        let hits = DIRECTORIES.map(|p| {
+            songs
+                .iter()
+                .filter(|s| s.platform == p && !s.title.is_empty() && s.official_url().is_some())
+                .count()
+        });
+        println!("metadata with usable identity by directory {hits:?}");
+        assert!(hits.iter().all(|n| *n > 0));
+    }
     #[test]
     fn same_batch_rescores_matches_without_repeating_search() {
         let s = song(Platform::QQ, "a");

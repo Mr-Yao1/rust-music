@@ -148,6 +148,10 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     if op == "check_update" {
         return updates::check(abi, idx as u64);
     }
+    if op == "official_url" {
+        let song: Song = serde_json::from_value(arg.clone()).map_err(|_| "无效曲目")?;
+        return Ok(json!({"url":song.official_url().ok_or("这首曲目没有可用的原平台页面")?}));
+    }
     if op == "source_begin" {
         return Ok(json!({"request":resolver::sources::begin()}));
     }
@@ -183,7 +187,12 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 SearchFilter::QQ,
                 SearchFilter::Netease,
                 SearchFilter::Open,
-            ][idx.min(4)];
+                SearchFilter::Kugou,
+                SearchFilter::Migu,
+            ]
+            .get(idx)
+            .copied()
+            .ok_or("无效搜索范围")?;
             let result = search::search_all(key, filter, 25);
             let count = result.len();
             lock().results = result;
@@ -270,6 +279,7 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     title: item["title"].as_str().unwrap_or("本地音乐").into(),
                     artist: item["artist"].as_str().unwrap_or("本地音乐").into(),
                     album: item["album"].as_str().unwrap_or_default().into(),
+                    kugou: None,
                     cover_url: None,
                     duration_secs: item["duration"].as_u64().unwrap_or(0) / 1000,
                 });
@@ -427,6 +437,7 @@ fn playback_modes() {
         artist: String::new(),
         album: String::new(),
         duration_secs: 0,
+        kugou: None,
         cover_url: None,
     };
     let mut l = Library {

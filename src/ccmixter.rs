@@ -122,6 +122,7 @@ fn item(row: &Value, target: Option<&Song>, flac_only: bool) -> Option<(Song, Re
         artist: artist.into(),
         album: CATALOGUE.into(),
         duration_secs,
+        kugou: None,
         cover_url: None,
     };
     Some((song, Recording { url, origin: None }))

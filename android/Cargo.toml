@@ -1,6 +1,6 @@
 [package]
 name = "rust-music-android"
-version = "0.7.4"
+version = "0.7.7"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -12,6 +12,7 @@ crate-type = ["cdylib","rlib"]
 desktop-discovery = []
 
 [dependencies]
+base64 = "0.22.1"
 snow = { version = "=0.10.3", default-features = false, features = ["std", "ring-accelerated"] }
 zeroize = "1.9"
 ring = "0.17"

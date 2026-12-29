@@ -210,12 +210,12 @@ public class MainActivity extends Activity {
    });
    choice.setSelected(openCatalog==open);choice.setEnabled(!busy);put(scope,choice,0,40,1);
   }
-  if(openCatalog){
-   gap(8);
-   TextView info=label("独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。",12,dim,false);
-   info.setSingleLine(false);put(body,info,-1,-2,0);
-  }
-  if(!status.isEmpty())head(status);else if(!openCatalog)head("输入歌名或歌手，点击搜索");
+  gap(8);
+  TextView info=label(openCatalog
+   ?"独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。"
+   :"搜索 5 个目录，播放取决于授权和可用音源。",12,dim,false);
+  info.setSingleLine(false);put(body,info,-1,-2,0);
+  if(!status.isEmpty())head(status);
   if(hasResults)songs("search");
  }
  void setting(String t,String op,String[] opts,int value){
@@ -430,14 +430,30 @@ public class MainActivity extends Activity {
    if(reply.has("error"))toast(reply.optString("error"));else Playback.send(this,"play",k,idx);
   }).setNegativeButton("取消",null).show();
  }
+ void openOriginal(JSONObject song){
+  JSONObject reply=call("official_url",song);
+  String error=text(reply,"error");
+  if(!error.isEmpty()){toast(error);return;}
+  Uri url=Uri.parse(text(reply,"url"));
+  if(!"https".equals(url.getScheme())||TextUtils.isEmpty(url.getHost())||url.getUserInfo()!=null){
+   toast("这首歌没有可用的原平台链接");return;
+  }
+  try{startActivity(new Intent(Intent.ACTION_VIEW,url).addCategory(Intent.CATEGORY_BROWSABLE));}
+  catch(ActivityNotFoundException|SecurityException e){toast("无法打开原平台，请检查默认浏览器");}
+ }
  void actions(JSONObject s,String k,int idx){
-  ArrayList<String> options=new ArrayList<>(Arrays.asList("播放","下载 · "+Downloads.description(state)));
+  LinkedHashMap<String,Runnable> options=new LinkedHashMap<>();
+  options.put("播放",()->Playback.send(this,"play",k,idx));
+  options.put("下载 · "+Downloads.description(state),()->export(s));
   String platform=text(s,"platform");
-  if(!platform.equals("Local")&&!platform.equals("Open"))options.add("切换音源");
-  if(k.equals("local"))options.add("从本地列表移除");
-  new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(options.toArray(new String[0]),(d,i)->{
-   if(i==0)Playback.send(this,"play",k,idx);else if(i==1)export(s);else if(options.get(i).equals("切换音源"))chooseSource(s,k,idx);else remove(k,idx);
-  }).setNegativeButton("取消",null).show();
+  if(!platform.equals("Local")&&!platform.equals("Open")){
+   options.put("切换音源",()->chooseSource(s,k,idx));
+   options.put("在原平台打开",()->openOriginal(s));
+  }
+  if(k.equals("local"))options.put("从本地列表移除",()->remove(k,idx));
+  String[] labels=options.keySet().toArray(new String[0]);
+  new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(labels,(d,i)->options.get(labels[i]).run())
+   .setNegativeButton("取消",null).show();
  }
  void folderOptions(){
   if(Build.VERSION.SDK_INT<29){pickFolder();return;}

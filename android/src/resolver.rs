@@ -8,12 +8,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+// A successful cold handshake can take over 9s on a congested gateway.
+// The overall playback deadline and independent source scheduling still apply.
+const RESOLVE_CONNECT: Duration = Duration::from_secs(14);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(24);
 const FAILURE_WINDOW: Duration = Duration::from_secs(90);
-const XINGHAI_HOSTS: [&str; 2] = [
-    "https://yy.kxwa.top/lx/api/",
-    "https://yy.zddyr.top/lx/api/",
-];
+#[path = "xinghai.rs"]
+mod xinghai;
+const XINGHAI_HOSTS: [&str; 2] = [xinghai::API, "https://yy.kxwa.top/lx/api/"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue {
@@ -121,15 +123,12 @@ type Resolution = Result<ResolvedAudio, Issue>;
 fn response(
     request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::Response, Issue> {
-    let r = request
-        .timeout(RESOLVE_TIMEOUT)
-        .send()
-        .map_err(Issue::network)?;
+    let r = request.send().map_err(Issue::network)?;
     match r.status().as_u16() {
         200..=299 => Ok(r),
         401 => Err(Issue::Http(401)),
         403 => {
-            sources::note("默认在线解析", "HTTP 403 · 无访问权限");
+            sources::note("星海在线解析", "HTTP 403 · 无访问权限");
             Err(Issue::Restricted)
         }
         404 => Err(Issue::Missing),
@@ -139,7 +138,19 @@ fn response(
 fn read_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, Issue> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    response(request)?
+    let response = response(request.timeout(RESOLVE_TIMEOUT))?;
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            let mime = s.to_ascii_lowercase();
+            mime.starts_with("audio/") || mime.starts_with("video/")
+        })
+    {
+        return Err(Issue::Invalid);
+    }
+    response
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(Issue::body)?;
@@ -311,6 +322,13 @@ fn fetch_token(client: &Client, base: &str, state: &Mutex<Gateway>) -> Result<St
                 return Ok(token.clone());
             }
         }
+    }
+    if base == xinghai::API {
+        let token = xinghai::session(client, base, device_id()?)?;
+        if let Ok(mut g) = state.lock() {
+            g.token = Some((token.clone(), Instant::now() + Duration::from_secs(270)));
+        }
+        return Ok(token);
     }
     let json = read_json(
         client
@@ -532,14 +550,7 @@ fn resolve_on(
             }
             std::thread::sleep(POLL)
         };
-        let result = read_json(
-            client
-                .get(XINGHAI_HOSTS[i])
-                .query(params)
-                .header("X-Token", &token)
-                .header("X-Client", "LX-Music-Mobile")
-                .header("Accept", "application/json"),
-        );
+        let result = fetch_lookup(client, XINGHAI_HOSTS[i], params, &token, i == 0);
         let expired = match &result {
             Err(Issue::Http(401)) => true,
             Ok(v) => v["code"] == 401 || v["code"] == "401",
@@ -560,32 +571,29 @@ fn resolve_on(
         tickets[i] = None;
         refreshed = true;
     };
-    check_code(&json)?;
     check_active(hosts, active, tickets)?;
-    if json.get("code").is_none() {
-        return Err(Issue::Invalid);
-    }
-    if json["code"] != 200 && json["code"] != "200" {
-        return Err(Issue::Missing);
-    }
-    let url = json
-        .get("url")
-        .or_else(|| json.pointer("/data/url"))
-        .and_then(Value::as_str)
-        .ok_or(Issue::Missing)?;
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(Issue::Invalid);
-    }
-    let q = json["quality"].as_str().unwrap_or("");
-    Ok(ResolvedAudio {
-        url: url.to_string(),
-        via: if q.is_empty() {
-            "高速通道".into()
-        } else {
-            format!("通道 A · {q}")
-        },
-        format: json["format"].as_str().unwrap_or("mp3").into(),
-    })
+    xinghai::parse(&json, false)
+}
+fn fetch_lookup(
+    client: &Client,
+    endpoint: &str,
+    params: &[(&str, String)],
+    token: &str,
+    modern: bool,
+) -> Result<Value, Issue> {
+    let label = if modern {
+        xinghai::platform_client()
+    } else {
+        "LX-Music-Mobile".into()
+    };
+    read_json(
+        client
+            .get(endpoint)
+            .query(params)
+            .header("X-Token", token)
+            .header("X-Client", label)
+            .header("Accept", "application/json"),
+    )
 }
 fn try_hosts(
     states: &[Mutex<Gateway>],
@@ -646,9 +654,9 @@ fn try_in_order(
             if let Some(e) = issue {
                 sources::note(
                     if i == 0 {
-                        "默认节点 1"
+                        "星海聚合"
                     } else {
-                        "默认节点 2"
+                        "星海兼容"
                     },
                     &e.message(),
                 );
@@ -1035,6 +1043,7 @@ mod gateway_tests {
                     Err(Issue::Http(504))
                 } else {
                     Ok(ResolvedAudio {
+                        downloadable: true,
                         url: "test".into(),
                         via: String::new(),
                         format: String::new(),
@@ -1131,7 +1140,7 @@ mod gateway_tests {
         assert!(states[0].lock().unwrap().last_failure.is_none());
     }
     #[test]
-    fn slow_metadata_response_survives_old_five_second_limit() {
+    fn slow_metadata_response_survives_old_twelve_second_limit() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1139,7 +1148,7 @@ mod gateway_tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0; 512];
             assert!(stream.read(&mut buf).unwrap() > 0);
-            std::thread::sleep(Duration::from_millis(6100));
+            std::thread::sleep(Duration::from_millis(13100));
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
@@ -1150,7 +1159,8 @@ mod gateway_tests {
         let result = read_json(client.get(format!("http://{addr}/metadata")));
         t.join().unwrap();
         assert_eq!(result.unwrap(), serde_json::json!({}));
-        assert_eq!(RESOLVE_TIMEOUT, Duration::from_secs(12));
+        assert!(RESOLVE_CONNECT >= Duration::from_secs(10));
+        assert!(RESOLVE_TIMEOUT >= Duration::from_secs(18));
     }
     #[test]
     fn respect_denials_and_rate_limits() {
@@ -1196,10 +1206,11 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
         "https://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_{}&format=mp3&response=url",
         rid.trim_start_matches("MUSIC_")
     );
-    let resp = response(client.get(&url))?;
+    let resp = response(client.get(&url).timeout(Duration::from_secs(12)))?;
     let text = resp.text().map_err(Issue::network)?.trim().to_string();
-    if text.starts_with("http://") || text.starts_with("https://") {
+    if reqwest::Url::parse(&text).is_ok_and(|url| xinghai::public_media(&url)) {
         return Ok(ResolvedAudio {
+            downloadable: true,
             url: text,
             via: "通道 B".to_string(),
             format: "mp3".to_string(),
@@ -1247,7 +1258,7 @@ pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
 pub fn fetch_lyrics(song: &Song) -> Vec<LyricLine> {
     let client = http_client(8);
     match song.platform {
-        Platform::Local | Platform::Open => Vec::new(),
+        Platform::Local | Platform::Open | Platform::Kugou | Platform::Migu => Vec::new(),
         Platform::Kuwo => fetch_kuwo_lyrics(&client, &song.id),
         Platform::QQ => fetch_qq_lyrics(&client, &song.id),
         Platform::Netease => fetch_netease_lyrics(&client, &song.id),

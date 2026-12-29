@@ -50,6 +50,7 @@ impl Entry {
             artist: self.artist.into(),
             album: format!("National Jukebox · {}", self.year),
             duration_secs: 0,
+            kugou: None,
             cover_url: None,
         }
     }

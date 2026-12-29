@@ -199,6 +199,7 @@ fn parse_song_item(item: &Value) -> Option<Song> {
         artist,
         album,
         duration_secs,
+        kugou: None,
         cover_url,
     })
 }

@@ -10,14 +10,20 @@ Rust Music 是一款以 Rust 为核心的音乐播放器。可以搜索和播放
 
 | 系统 OS | 下载 Download | 版本与说明 |
 | :--- | :--- | :--- |
-| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-Android-v0.7.4-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-Android-v0.7.4-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-Android-v0.7.4-x86_64.apk) | v0.7.4 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
-| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-v0.7.4-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-v0.7.4-windows-x64.zip) | v0.7.4 · 首次安装选 Setup，免安装选 Portable。 |
-| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-Apple-Xcode.zip) | v0.7.4 · 构建 70400 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.7.4/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
-| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/Rust-Music-Apple-Xcode.zip) | v0.7.4 · 构建 70400 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.7.4/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
+| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-x86_64.apk) | v0.7.7 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
+| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-v0.7.7-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-v0.7.7-windows-x64.zip) | v0.7.7 · 首次安装选 Setup，免安装选 Portable。 |
+| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Apple-Xcode.zip) | v0.7.7 · 构建 70700 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.7.7/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
+| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Apple-Xcode.zip) | v0.7.7 · 构建 70700 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.7.7/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
 
-[查看 v0.7.4 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.7.4) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.4/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
+[查看 v0.7.7 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.7.7) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
 
 macOS 和 iOS 共用 Xcode 工程。Rust 核心已交叉编译，应用仍需在 Mac 上用 Xcode 构建、签名和验证。当前版本未提供 DMG 或已签名的 IPA。
+
+## v0.7.7 更新内容
+
+- **五平台搜索和解析**　综合搜索支持酷我、QQ 音乐、网易云音乐、酷狗和咪咕。播放、预热和下载可以直接使用原平台曲目标识。原线路失败后，播放器会在已启用的来源中匹配同一录音。歌曲菜单增加「在原平台打开」。
+- **连接与诊断**　星海解析连接时限调整为 14 秒，单次请求总时限调整为 24 秒。连接测试分别核对三个接口的响应格式，在音源诊断中显示耗时和失败原因。
+- **使用限制**　接口可达只说明服务有响应。测试期间部分线路出现 HTTP 502、503 和权限限制，QQ 搜索也可能没有结果。播放和下载仍取决于服务状态、录音版本与授权。请仅使用有权播放或保存的录音。
 
 ## v0.7.4 更新内容
 
@@ -40,13 +46,13 @@ macOS 和 iOS 共用 Xcode 工程。Rust 核心已交叉编译，应用仍需在
 
 - **预热下一首**　当前歌曲播放约 2 秒后，提前向默认音源查询下一首的播放地址。随机播放沿用预选曲目，单曲循环和本地文件跳过。默认开启，可在「音源管理」关闭。预热不下载音频，实际切歌仍需传输并校验文件。
 - **管理音源**　四端均可调整音源顺序、启停音源、测试连接或为单曲指定音源。自动模式记住上次成功的来源，也可清除记录。
-- **自动切换**　首选音源响应慢时，可并行查询其他可用来源。默认解析单次请求限时 12 秒，按节点单独记录故障，减少短暂网络波动对后续播放的影响。
+- **自动切换**　首选音源响应慢时，可并行查询其他可用来源。星海解析单次请求限时 24 秒，按节点单独记录故障，减少短暂网络波动对后续播放的影响。
 - **扩展曲库**　支持公开的公有领域及 CC0 录音目录，也可连接 Navidrome、Jellyfin 或自定义 HTTPS 曲库。备用录音需通过匹配和音频校验。
 
 ## 解析与通知
 
 - **更换设备后首次播放**　四端分别为每次安装生成并保存随机标识，解析服务的临时凭据按服务地址独立缓存，避免不同服务互相覆盖。搜索与备用解析请求改用 HTTPS。
-- **服务故障处理**　默认解析单次请求限时 12 秒。同一节点在 90 秒内连续两次请求失败后暂停 20 秒，持续失败时逐步延长到 120 秒，同一次播放只计一次。权限受限或请求过于频繁时停止该服务的尝试，仍可匹配个人曲库。
+- **服务故障处理**　星海解析单次请求限时 24 秒。同一节点在 90 秒内连续两次请求失败后暂停 20 秒，持续失败时逐步延长到 120 秒，同一次播放只计一次。权限受限或请求过于频繁时停止该服务的尝试，仍可匹配个人曲库。
 - **macOS 与 iOS 更新提醒**　默认在启动及回到前台时按每天一次的频率检查更新。发现新版时显示应用内提醒，可在「设置 → 关于 Rust Music」开启「系统更新通知」并授权。同一构建只自动提醒一次。系统通知由应用本地发出，完全退出或被系统挂起时不会实时推送。
 - **切歌响应**　Android、macOS 和 iOS 允许新曲目与仍在等待的上一首并行处理，并跳过尚未开始的过时任务。
 - **错误提示**　区分解析连接失败、超时、部分 HTTP 错误、权限限制和没有匹配版本。已验证的缓存仍可在本机使用，其他设备需独立获取音频。第三方服务中断时，未缓存曲目仍可能暂时无法播放。
@@ -58,12 +64,36 @@ Windows 打开「设置 → 常规 → 音源管理」，Android、macOS 和 iOS
 - **调整顺序**　点击 ↑ 或 ↓。Android 通过每行的「⋯」上移、下移或测试。停用的音源和未连接的曲库不会参与新的网络请求。恢复默认顺序会保留开关和单曲选择。
 - **切换单曲**　在 Windows 右键歌曲，Android 长按或点「⋯」，Mac 和 iPhone 打开歌曲菜单，选择「切换音源」。选择后从头播放，仅为这首歌保存首选。切回「自动选择」会清除这首歌的首选和上次成功记录。
 - **上次成功**　自动模式优先尝试这首歌上次通过音频校验的来源，其余来源结合智能排序和列表顺序补位。最多记住 1000 首。清除成功记录不会改变手动选择、收藏、歌单和音频文件。
-- **连接测试**　检测服务能否响应，个人曲库还会校验访问凭据。耗时指本次连接或播放准备时间，不能保证某首歌一定存在。默认在线解析的两个节点并行测试，各自最多等待 12 秒。测试成功后可以提前解除该节点的网络故障冷却，服务端限流仍会保留。
+- **连接测试**　检测服务能否响应，个人曲库还会校验访问凭据。耗时指本次连接或播放准备时间，不能保证某首歌一定存在。星海聚合、兼容和 GD 三个接口并行测试，各自最多等待 24 秒。测试成功后可以提前解除该节点的网络故障冷却，服务端限流仍会保留。
 
 ### 流式播放与音源排序
 
 - **流式播放** 默认开启。对于大小已知、最多 64 MiB 且开头能确认格式、时长并解码的 MP3、FLAC 与 WAV，播放器先播放收到的部分，同时继续接收。完整文件仍须通过音频校验才能进入缓存。若后续收到的数据不完整，播放可能中断，并按原有顺序尝试备用来源。其他格式、未知时长或不适合流式读取的文件仍会先完整校验。
 - **智能音源排序** 默认开启。尊重单曲指定和上次成功来源，其余按本机近期首段可播放耗时、连接测试、失败和未匹配记录调整。速度接近时沿用设置的顺序。关掉后严格按原有优先级选择。
+
+### 星海在线解析与自动切换
+
+「综合搜索」会并行向五个目录提交搜索词，最多等待 5 秒。按照各目录原有的相关性轮流取出结果。单个目录故障时仍展示其余结果。开放曲库为独立入口。
+
+| 标识 | 目录 | 录音标识 | 授权曲库中的字段 |
+| --- | --- | --- | --- |
+| S1 | 酷我 | 数字歌曲 ID | `kw` |
+| S2 | QQ 音乐 | 歌曲 MID | `tx` |
+| S3 | 网易云音乐 | 数字歌曲 ID | `wy` |
+| S4 | 酷狗 | 32 位文件哈希 | `kg` |
+| S5 | 咪咕 | 版权 ID，保留前导零 | `mg` |
+
+Windows 可以单选「源一」至「源五」。移动端使用综合入口。咪咕缺少时长字段时，仅在至少两种 MP3 码率的文件大小能推算出相差不超过 2 秒的时长时保留该条目。
+
+在「设置 → 音源管理」中，原有的默认音源现在显示为「星海在线解析」，原来的启用状态、排序和单曲偏好保持不变。直接点击搜索结果即可发起播放，也可从歌曲菜单下载。无需导入脚本或自建服务器。
+
+- **优先用原平台标识**　QQ、酷我、酷狗和咪咕走星海聚合，网易云优先使用星海脚本采用的 GD 线路。酷狗保留主文件标识、专辑号和不同音质的文件标识。原始标识不完整的旧记录能否播放取决于服务的匹配结果。
+- **自动切换**　播放与下载使用相同的录音核对逻辑。超时、服务端故障、找不到地址、文件无效或只收到短片段时，继续查找其他可用来源。核对曲名、歌手、专辑和时长，放弃不匹配的版本。下载 FLAC 时，只接受通过校验的 FLAC 原文件。权限受限或限流时停止该服务的尝试，其他已启用的独立音源仍可参与。
+- **使用范围**　仅使用有权播放或下载的录音。客户端拒绝加密格式、需要解密密钥的地址和明确禁止播放的响应。若来源明确标记仅可播放，其播放缓存不会提供给下载任务。私人曲库只用于播放。未启用需另行提供密钥的 ChKSz 线路和解密代理。酷狗和咪咕没有独立歌词接口。
+- **网络和隐私**　星海聚合会话使用本机随机安装标识、该服务返回的出口 IP 和短期会话信息。解析时向服务提交对应曲目标识和音质，部分线路也会提交曲名、歌手、专辑和时长。播放地址及会话凭据不写入音源诊断，也不会在公共节点共享。关闭「星海在线解析」即可停用这组线路。
+- **服务状态**　可在「音源管理」选择「测试」，展开「音源诊断」查看聚合、兼容和 GD 各自的连接情况。不同平台可能共用同一个后端，多个平台同时失效时，能否继续播放取决于其他来源是否提供同一录音。
+
+如未匹配到完整录音，可在歌曲菜单选择「在原平台打开」。客户端只会在你点击后打开原平台的 HTTPS 页面。咪咕使用曲名打开官方站内搜索，其他目录使用对应歌曲标识。原平台可能需要登录或订阅。软件没有加载第三方脚本、内置第三方私钥或启用解密代理。
 
 ### 开放曲库
 
@@ -75,15 +105,15 @@ Windows 打开「设置 → 常规 → 音源管理」，Android、macOS 和 iOS
 | [ccMixter](https://ccmixter.org/query-api) | `Sunrise` | 仅使用明确标注 CC0 的主录音及其同曲编码。查询会把搜索词或待匹配的曲名发给 ccMixter。目录能返回结果时，文件站仍可能拒绝访问。 |
 | [Keynata Commons](https://carf-coder.github.io/keynata-commons/) | `钢琴`、`keynata` | 提供 CC0 生成器乐。按相关关键词获取公开索引，在本机筛选，成功后最多保留 6 小时。普通歌曲仅在演出者及曲名符合目录规则时才查询该目录。 |
 
-「综合搜索」保留原有歌曲搜索。播放或下载时会根据启用状态、排序和录音匹配结果选择来源。公开目录无法补齐大多数商业歌曲，也不会用同名翻唱或不相关的器乐替换原曲。上述新来源不向公共节点共享录音。请根据所在地及用途确认录音的使用条件。
+播放或下载时会根据启用状态、排序和录音匹配结果选择来源。公开目录无法补齐大多数商业歌曲，也不会用同名翻唱或不相关的器乐替换原曲。上述新来源不向公共节点共享录音。请根据所在地及用途确认录音的使用条件。
 
 升级会保留音源顺序、开关、单曲偏好和最近成功记录。若旧版的 Internet Archive、Wikimedia Commons 和 Openverse 全部关闭，新增的三个来源也会保持关闭。可以在「设置 → 音源管理」分别启用。测试显示「目录可达」时，仅表示目录接口可以响应。
 
 ### 普通在线歌曲的解析与下载
 
 - 搜索、播放、预热和下载可在同一进程中复用最近 3 分钟的匹配结果。只保留有限数量的歌曲元数据。每次使用时重新核对曲名、歌手、专辑与时长，不在匹配缓存中保留播放链接和访问令牌。
-- 需要跨曲库匹配且没有可复用结果时，先查优先曲库。若 400 毫秒仍未返回，可同时查另一曲库。开启公共加速与智能排序时，近期至少两个节点提供足够的统计样本才会调整跨库首选。歌曲仍由本机向音源请求。普通在线歌曲的音频、访问凭据和播放地址不进入公共 P2P 网络。
-- 解析连接阶段限时 3 秒，单次请求总时限 12 秒。冷启动时，若首选网关 620 毫秒仍未准备好，可并行准备第二个网关，先就绪的网关处理解析。访问同一个网关的并发请求会复用正在建立的会话。预热仅用一个网关。
+- 跨曲库匹配时优先复用综合搜索中的同一录音。需要再次搜索时，最多查询其余四个曲库，首个查询 400 毫秒未返回时可以发起下一个查询。开启公共加速与智能排序时，近期至少两个节点提供足够的统计样本才会调整跨库首选。歌曲仍由本机向音源请求。普通在线歌曲的音频、访问凭据和播放地址不进入公共 P2P 网络。
+- 星海解析连接阶段限时 14 秒，单次请求总时限 24 秒。普通播放的总等待预算仍为 55 秒，其他已启用的独立音源可以在等待期间接手。冷启动时，若首选网关 620 毫秒仍未准备好，可并行准备第二个网关，先就绪的网关处理解析。访问同一个网关的并发请求会复用正在建立的会话。预热仅用一个网关。
 - 普通在线来源等响应头或接收最初的 32 KiB 时，其他来源仍有机会接手。播放和下载各自复用连接，完整的音频校验、试听拦截和手动选择保留。音源诊断会分开显示地址解析和接收耗时。所有来源都不可用时，仍可能没有可播放的完整录音。
 
 ### 公共 P2P 加速
@@ -142,13 +172,13 @@ Windows 打开「设置 → 常规 → 音源管理」，Android、macOS 和 iOS
 
 ### 网络波动与冷却
 
-一次解析开始时已在冷却的默认节点，本次不再加入重试。首次网络故障后，下一首仍可尝试。90 秒内连续失败两次后暂停 20 秒。冷却结束后若 90 秒内再次失败，依次暂停 40、80、120 秒，成功后重置。默认服务返回 HTTP 429 时两个地址同时暂停 60 秒，手动测试不会提前解除限流。其他独立来源在 90 秒内连续两次服务故障后暂停 60 秒。
+一次解析开始时已在冷却的默认节点，本次不再加入重试。首次网络故障后，下一首仍可尝试。90 秒内连续失败两次后暂停 20 秒。冷却结束后若 90 秒内再次失败，依次暂停 40、80、120 秒，成功后重置。星海聚合或兼容服务返回 HTTP 429 时两者同时暂停 60 秒，GD 线路单独计时，手动测试不会提前解除限流。其他独立来源在 90 秒内连续两次服务故障后暂停 60 秒。
 
 未找到同一录音不会触发服务冷却。对原有三个公开目录及 ccMixter，普通歌曲查询成功但没有匹配时，本机最多记住 128 条结果，60 秒内重试同曲同音质可跳过这些查询。连接超时、服务故障和主动切歌不会写入未命中记录。
 
 ### 音源诊断
 
-选择「默认在线解析」的「测试」，再展开「音源诊断」。两个默认节点分别检测，任意一个响应正常即显示可达。日志中可以分别查看两个节点的连接结果、HTTP 状态或失败原因。测试不请求歌曲，服务可达也可能遇到曲目未授权、版本不匹配或试听限制。遇到连接超时和短片段并存时，提示会同时保留两种原因。
+选择「星海在线解析」的「测试」，再展开「音源诊断」。客户端分别检查聚合服务的会话接口、兼容服务无曲目标识时的参数校验和 GD 的固定搜索响应。结果显示可达的接口数量和最快的有效响应时间，诊断日志列出各线路耗时和失败原因。仅返回 HTML 页面不会算作成功。测试不请求歌曲，服务可达也可能遇到曲目未授权、版本不匹配或试听限制。遇到连接超时和短片段并存时，提示会同时保留两种原因。
 
 播放时若解码时长与已知时长相差超过 3.5 秒，会显示实际时长和预期时长，并继续匹配其他可用来源。时长不足可能来自试听片段或不完整传输。日志只在内存中保留本次运行最近 40 条记录，使用 UTC 时间，可以复制或清空。记录不包含歌名、链接、令牌或服务器返回的原文。
 
@@ -164,13 +194,32 @@ Windows 打开「设置 → 常规 → 音源管理」，Android、macOS 和 iOS
 - 公开目录仅接受 `cc0` 和 `pdm`。自己有权访问的私有录音可标记 `personal`，并在单独的访问令牌框填写有效的 Bearer 令牌值。不填写 `Bearer ` 前缀。只向配置的同源目录和音频发送该令牌。不要将凭据写入 URL。
 - 保存后可在「音源管理」中调整顺序或单独停用。更换地址后请重新输入令牌。未配置时自动跳过，不影响其他渠道。旧版本已设置的顺序、开关和单曲选择会保留。
 
+#### 按平台标识匹配录音
+
+可在已授权的 HTTPS 曲库记录上增加可选的 `platform_ids`，以便区分同名或同一张专辑中的不同录音。以下为虚构的字段示例。只填写已确认指向同一录音的标识，值必须为字符串。
+
+```json
+{
+  "tracks": [{
+    "title": "示例录音", "artist": "录音者", "duration": 180,
+    "license": "personal", "url": "tracks/example.flac",
+    "platform_ids": {
+      "kw": "123", "tx": "001Example", "wy": "456",
+      "kg": "0123456789ABCDEF0123456789ABCDEF", "mg": "00001234"
+    }
+  }]
+}
+```
+
+提供该字段时，当前目录的标识必须匹配。录音还要通过既有的许可、同源地址、曲名、演出者、时长和版本校验。客户端不会将歌曲标识发送给这个自定义目录。省略字段时继续沿用旧版的曲目资料匹配。
+
 ### 播放顺序与隐私
 
 自动模式会优先复用通过校验的本机缓存。若有匹配的已导入音乐或其他音质缓存，优先用它们接替失败的首选，不再查询更多服务。直接打开本地文件不经过在线调度。手动指定音源后会优先尝试该来源，未成功时允许其他可用副本接替。在线播放和歌曲下载都会参考音源排序。在线下载只使用已启用的在线来源和符合音质要求的缓存，私人曲库不参与在线下载。
 
 首选请求失败时立即尝试下一项。自动模式等待 850 毫秒且首选仍未占用音频传输通道时，会并行查询第二个来源，手动首选的等待时间为 8 秒。每个播放请求最多同时尝试两个来源组，同一份公开录音可从原站和公共节点同时接收。播放请求总时限为 55 秒，包含音频传输。切歌时旧请求失效。应用核对曲名、歌手、时长和可用的专辑信息，并解码检查文件。
 
-- **默认在线解析**　沿用播放器已有的解析线路及其权限、频率限制和故障处理机制，作为一组管理。
+- **星海在线解析**　将五个平台的直查、版本匹配与兼容线路作为一组管理。
 - **公开目录**　[Internet Archive](https://archive.org/advancedsearch.php)、[Wikimedia Commons](https://commons.wikimedia.org/) 和 [Openverse](https://openverse.org/) 默认开启，兼容 v0.5.7 中的开关设置。无需账号或自建服务器。查询会发送歌名，部分目录还会收到歌手。只接受标记为公有领域或 CC0 的匹配录音。商业歌曲覆盖有限，聚合目录的结果可能重复。
 - **个人曲库**　可以使用自己获准访问的 Navidrome 或 Jellyfin 服务。配置后可独立调整开关和顺序，未配置的服务会自动跳过。
 
@@ -288,8 +337,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 
 ```powershell
 $dist = (Resolve-Path dist).Path
-.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.7.4
-makensis /INPUTCHARSET UTF8 /DVERSION=0.7.4 "/DDIST=$dist" packaging\windows.nsi
+.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.7.7
+makensis /INPUTCHARSET UTF8 /DVERSION=0.7.7 "/DDIST=$dist" packaging\windows.nsi
 ```
 
 打包时需要 `dist/THIRD-PARTY-NOTICES.txt`。GitHub Release 须附同名的 `rust-music.exe`、`rust-music.exe.sig` 和对应源码，标签格式为 `v主版本.次版本.补丁`。正式签名私钥仅保存在发布者电脑的 `.signing` 目录，由 Windows 当前用户保护，请勿上传。
