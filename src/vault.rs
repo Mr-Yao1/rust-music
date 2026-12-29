@@ -72,7 +72,7 @@ pub fn change(i: usize, url: &str, key: &str) -> Result<(), String> {
         libraries::connect(i, "", "", false)?;
         return Ok(());
     }
-    if key.trim().is_empty() || url.trim().is_empty() {
+    if (i != 2 && key.trim().is_empty()) || url.trim().is_empty() {
         return Err("请输入服务器地址和访问密钥".into());
     }
     let message = "无法保护或保存密钥";

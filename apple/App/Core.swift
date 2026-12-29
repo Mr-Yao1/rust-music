@@ -112,7 +112,7 @@ enum Core {
 }
 
 enum LibraryVault {
-    static let names = ["Navidrome", "Jellyfin"]
+    static let names = ["Navidrome", "Jellyfin", "自定义 HTTPS 曲库"]
     private static func query(_ index:Int) -> [String:Any] {
         [kSecClass as String:kSecClassGenericPassword,
          kSecAttrService as String:(Bundle.main.bundleIdentifier ?? "RustMusic") + ".libraries",

@@ -66,16 +66,25 @@ public class Playback extends Service {
  int pos(){try{return ready?player.getCurrentPosition():0;}catch(Exception e){return 0;}}
  void seek(long ms){if(ready){player.seekTo(ms,MediaPlayer.SEEK_CLOSEST);}}
  void pause(){resume=false;want=false;if(ready)player.pause();publish();}
+ final Runnable warmNext=new Runnable(){
+  public void run(){
+   if(!ready||!want||player==null)return;
+   if(player.isPlaying())call("warm",obj("pos",pos()/1000,"total",duration/1000));
+   main.postDelayed(this,2000);
+  }
+ };
  void start(){
   resume=false;want=true;
   if(ready){
    if(!focused)focused=manager.requestAudioFocus(focus)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
    if(!focused){pause();return;}
    player.start();
+   main.removeCallbacks(warmNext);main.postDelayed(warmNext,2000);
   }
   publish();
  }
  void clear(){
+  main.removeCallbacks(warmNext);
   generation++;ready=false;duration=0;want=false;resume=false;
   if(eq!=null){eq.release();eq=null;}
   if(player!=null){player.release();player=null;}
@@ -88,6 +97,7 @@ public class Playback extends Service {
   if(song==null){error(data.optString("error","请先选择歌曲"));return;}
   want=true;publish();
   final JSONObject track=song;
+  try{track.put("request",call("source_begin").getLong("request"));}catch(JSONException e){error("无法创建播放请求");return;}
   io.execute(()->{
    Bitmap b=cover(track);
    main.post(()->{if(g==generation&&b!=null){art=b;publish();}});

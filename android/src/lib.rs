@@ -27,6 +27,8 @@ static LIBRARY: OnceLock<Mutex<Library>> = OnceLock::new();
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Library {
+    #[serde(skip)]
+    upcoming: resolver::prewarm::Next,
     local: Vec<Song>,
     favorites: Vec<Song>,
     history: Vec<Song>,
@@ -106,14 +108,11 @@ impl Library {
             "prev" => (self.index + n - 1) % n,
             "complete" if self.mode == 1 => self.index,
             _ if self.mode == 2 && n > 1 => {
-                let x = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos() as usize;
-                (self.index + 1 + x % (n - 1)) % n
+                self.upcoming.shuffled(self.index, n)
             }
             _ => (self.index + 1) % n,
         };
+        self.upcoming = Default::default();
         self.index = idx;
     }
     fn overview(&self) -> Value {
@@ -147,6 +146,8 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     };
     if op == "device_abi" { return Ok(json!({"abi":abi})); }
     if op == "check_update" { return updates::check(abi,idx as u64); }
+    if op == "source_begin" { return Ok(json!({"request":resolver::sources::begin()})); }
+    if op == "sources" { return resolver::sources::command(arg); }
     if op=="library_address" {return Ok(json!({"url":resolver::libraries::address(idx)}))}
     if op=="library_restore" || op=="library_test" {
         let url=arg["url"].as_str().unwrap_or("");
@@ -197,7 +198,8 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
             }
             let quality = [Quality::Q128k, Quality::Q320k, Quality::Flac][lock().quality.min(2)];
             let local = if arg["skipLocal"]==true{vec![]}else{lock().local.clone()};
-            let (path, via) = resolver::fetch_with_library(&song,quality,&local)?;
+            let request = arg["request"].as_u64().ok_or("无效播放请求")?;
+            let (path, via) = resolver::fetch_with_library(&song,quality,&local,request)?;
             let limit = lock().limit;
             storage::maintain_cache(limit, Some(&song));
             return Ok(json!({"uri":path,"via":via}));
@@ -212,6 +214,15 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     let mut l = lock();
     match op {
         "init" | "state" => return Ok(l.overview()),
+        "warm" => {
+            if l.mode != 1 {
+                let q = [Quality::Q128k, Quality::Q320k, Quality::Flac][l.quality.min(2)];
+                let list = &mut *l;
+                list.upcoming.tick(&list.queue, list.index, list.mode == 2, q,
+                    arg["pos"].as_u64().unwrap_or(0), arg["total"].as_u64().unwrap_or(0));
+            }
+            return Ok(json!({}));
+        }
         "list" => return Ok(json!({"songs":l.list(key)})),
         "local" => {
             for item in arg["items"].as_array().ok_or("没有可导入的文件")? {
@@ -239,6 +250,7 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
             if key != "queue" {
                 l.queue = l.list(key).to_vec();
             }
+            l.upcoming = Default::default();
             l.index = idx;
         }
         "next" | "prev" | "complete" => l.step(op),
@@ -278,12 +290,16 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 l.local.remove(idx);
             }
         }
-        "mode" => l.mode = (l.mode + 1) % 3,
+        "mode" => {
+            l.mode = (l.mode + 1) % 3;
+            l.upcoming = Default::default();
+            resolver::prewarm::cancel();
+        }
         "dark" => l.dark = !l.dark,
         "translate" => l.translate = !l.translate,
         "download_format"=>l.download_format=idx.min(1),
         "download_quality"=>l.download_quality=idx.min(3),
-        "quality" => l.quality = idx.min(2),
+        "quality" => { l.quality = idx.min(2); resolver::prewarm::cancel(); }
         "limit" => {
             l.limit = idx.min(1024) as u32;
             storage::maintain_cache(l.limit, l.song());

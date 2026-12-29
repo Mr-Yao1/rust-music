@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+const FAILURE_WINDOW: Duration = Duration::from_secs(90);
 const XINGHAI_HOSTS: [&str; 2] = [
     "https://yy.kxwa.top/lx/api/",
     "https://yy.zddyr.top/lx/api/",
@@ -17,6 +19,9 @@ const XINGHAI_HOSTS: [&str; 2] = [
 enum Issue {
     Timeout,
     Connect,
+    Dns,
+    Tls,
+    Reset,
     Http(u16),
     Invalid,
     Missing,
@@ -28,14 +33,48 @@ impl Issue {
         if e.is_timeout() {
             Self::Timeout
         } else if e.is_connect() {
-            Self::Connect
+            return Self::connection_cause(&e);
         } else {
             Self::Invalid
         }
     }
+    fn connection_cause(e: &(dyn std::error::Error + 'static)) -> Self {
+        let mut cause = e.source();
+        while let Some(err) = cause {
+            if let Some(io) = err.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) {
+                    return Self::Reset;
+                }
+            }
+            let text = err.to_string().to_lowercase();
+            if ["certificate", "tls", "handshake"]
+                .iter()
+                .any(|v| text.contains(v))
+            {
+                return Self::Tls;
+            }
+            if ["dns", "name resolution", "lookup address"]
+                .iter()
+                .any(|v| text.contains(v))
+            {
+                return Self::Dns;
+            }
+            if text.contains("connection reset") {
+                return Self::Reset;
+            }
+            cause = err.source();
+        }
+        Self::Connect
+    }
     fn message(self) -> String {
         match self {
             Self::Timeout => "解析服务响应超时，请稍后重试".into(),
+            Self::Dns => "域名解析失败".into(),
+            Self::Tls => "TLS 握手或证书验证失败".into(),
+            Self::Reset => "连接被重置".into(),
             Self::Connect => "无法连接解析服务，请检查网络或稍后重试".into(),
             Self::Http(429) => "解析服务请求频繁，请稍后重试（429）".into(),
             Self::Http(n) => format!("解析服务暂不可用（HTTP {n}）"),
@@ -48,7 +87,13 @@ impl Issue {
     fn transient(self) -> bool {
         matches!(
             self,
-            Self::Timeout | Self::Connect | Self::Http(408 | 500..=599) | Self::Invalid
+            Self::Timeout
+                | Self::Connect
+                | Self::Dns
+                | Self::Tls
+                | Self::Reset
+                | Self::Http(408 | 500..=599)
+                | Self::Invalid
         )
     }
 }
@@ -57,13 +102,16 @@ fn response(
     request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::Response, Issue> {
     let r = request
-        .timeout(Duration::from_secs(5))
+        .timeout(RESOLVE_TIMEOUT)
         .send()
         .map_err(Issue::network)?;
     match r.status().as_u16() {
         200..=299 => Ok(r),
         401 => Err(Issue::Http(401)),
-        403 => Err(Issue::Restricted),
+        403 => {
+            sources::note("默认在线解析", "HTTP 403 · 无访问权限");
+            Err(Issue::Restricted)
+        }
         404 => Err(Issue::Missing),
         n => Err(Issue::Http(n)),
     }
@@ -84,6 +132,7 @@ fn read_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, Issue>
 // Never report credentials, query strings or temporary playback links in errors.
 #[derive(Default)]
 struct Gateway {
+    last_failure: Option<Instant>,
     token: Option<(String, Instant)>,
     cooldown: Option<(Issue, Instant)>,
 }
@@ -94,14 +143,51 @@ impl Gateway {
             .map(|(e, _)| e)
     }
     fn record(&mut self, issue: Option<Issue>, now: Instant) {
-        self.cooldown = issue
-            .filter(|e| e.transient() || *e == Issue::Http(429))
-            .map(|e| {
-                (
-                    e,
-                    now + Duration::from_secs(if e == Issue::Http(429) { 60 } else { 20 }),
-                )
-            });
+        // A late success from a parallel request must not cancel a rate limit.
+        if self.blocked(now) == Some(Issue::Http(429)) && issue != Some(Issue::Http(429)) {
+            return;
+        }
+        self.cooldown = None;
+        match issue {
+            Some(e @ Issue::Http(429)) => {
+                self.last_failure = None;
+                self.cooldown = Some((e, now + Duration::from_secs(60)));
+            }
+            Some(e) if e.transient() => {
+                if self
+                    .last_failure
+                    .is_some_and(|t| now.saturating_duration_since(t) < FAILURE_WINDOW)
+                {
+                    self.last_failure = None;
+                    self.cooldown = Some((e, now + Duration::from_secs(20)));
+                } else {
+                    self.last_failure = Some(now);
+                }
+            }
+            _ => self.last_failure = None,
+        }
+    }
+    fn reachable(&mut self, now: Instant) {
+        if self.blocked(now) != Some(Issue::Http(429)) {
+            self.cooldown = None;
+            self.last_failure = None;
+        }
+    }
+}
+// A track can be matched against several catalogs. One transport outage must
+// not count as several failures just because these catalogs share a gateway.
+struct GatewayPass<'a> {
+    speculative: bool,
+    failed: [Option<Issue>; XINGHAI_HOSTS.len()],
+    active: &'a dyn Fn() -> bool,
+}
+impl<'a> GatewayPass<'a> {
+    fn new(active: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            speculative: false,
+            failed: [None; XINGHAI_HOSTS.len()],
+            active,
+        }
     }
 }
 static GATEWAYS: std::sync::LazyLock<[Mutex<Gateway>; 2]> =
@@ -243,15 +329,44 @@ fn resolve_on(
 }
 fn try_hosts(
     states: &[Mutex<Gateway>],
+    pass: &mut GatewayPass,
     mut run: impl FnMut(usize, &Mutex<Gateway>) -> Resolution,
 ) -> Resolution {
     let mut reason = Issue::Missing;
     for (i, state) in states.iter().enumerate() {
-        let blocked = state.lock().ok().and_then(|g| g.blocked(Instant::now()));
+        if !(pass.active)() {
+            return Err(Issue::Missing);
+        }
+        let blocked = state
+            .lock()
+            .ok()
+            .and_then(|g| g.blocked(Instant::now()))
+            .or(pass.failed[i]);
         let result = if let Some(e) = blocked {
             Err(e)
         } else {
             let result = run(i, state);
+            // Do not penalize foreground playback for speculative network failures.
+            // A rate limit remains binding even if playback has since changed.
+            if pass.speculative && !matches!(result, Err(Issue::Http(429))) {
+                return result;
+            }
+            if !(pass.active)() && !matches!(result, Err(Issue::Http(429))) {
+                return Err(Issue::Missing);
+            }
+            if let Err(e) = &result {
+                if e.transient() {
+                    pass.failed[i] = Some(*e);
+                }
+                sources::note(
+                    if i == 0 {
+                        "默认节点 1"
+                    } else {
+                        "默认节点 2"
+                    },
+                    &e.message(),
+                );
+            }
             if let Ok(mut g) = state.lock() {
                 g.record(result.as_ref().err().copied(), Instant::now());
             }
@@ -267,8 +382,12 @@ fn try_hosts(
     }
     Err(reason)
 }
-fn request_xinghai(client: &Client, params: &[(&str, String)]) -> Resolution {
-    try_hosts(&*GATEWAYS, |i, state| {
+fn request_xinghai(
+    client: &Client,
+    pass: &mut GatewayPass,
+    params: &[(&str, String)],
+) -> Resolution {
+    try_hosts(&*GATEWAYS, pass, |i, state| {
         resolve_on(client, XINGHAI_HOSTS[i], params, state)
     })
 }
@@ -297,7 +416,7 @@ mod gateway_tests {
         for token in ["first", "second"] {
             let state = Mutex::new(Gateway {
                 token: Some((token.into(), Instant::now() + Duration::from_secs(5))),
-                cooldown: None,
+                ..Gateway::default()
             });
             assert_eq!(fetch_token(&client, "unused", &state).unwrap(), token);
         }
@@ -317,8 +436,8 @@ mod gateway_tests {
             Mutex::new(Gateway::default()),
         ];
         let mut calls = vec![];
-        for _ in 0..2 {
-            let result = try_hosts(&states, |i, _| {
+        for _ in 0..3 {
+            let result = try_hosts(&states, &mut GatewayPass::new(&|| true), |i, _| {
                 calls.push(i);
                 if i == 0 {
                     Err(Issue::Http(504))
@@ -332,9 +451,114 @@ mod gateway_tests {
             });
             assert!(result.is_ok());
         }
-        assert_eq!(calls, [0, 1, 1]);
+        assert_eq!(calls, [0, 1, 0, 1, 1]);
         let g = states[0].lock().unwrap();
         assert_eq!(g.blocked(Instant::now() + Duration::from_secs(21)), None);
+    }
+    #[test]
+    fn failed_gateway_is_counted_once_per_playback() {
+        let states = [
+            Mutex::new(Gateway::default()),
+            Mutex::new(Gateway::default()),
+        ];
+        let mut calls = 0;
+        for pass_index in 0..3 {
+            let mut pass = GatewayPass::new(&|| true);
+            for _ in 0..3 {
+                let result = try_hosts(&states, &mut pass, |_, _| {
+                    calls += 1;
+                    Err(Issue::Timeout)
+                });
+                assert_eq!(result.unwrap_err(), Issue::Timeout);
+            }
+            assert_eq!(calls, [2, 4, 4][pass_index]);
+        }
+        let mut g = states[0].lock().unwrap();
+        let now = Instant::now();
+        assert_eq!(g.blocked(now), Some(Issue::Timeout));
+        g.reachable(now);
+        assert_eq!(g.blocked(now), None);
+    }
+    #[test]
+    fn stale_failures_recovery_and_rate_limits() {
+        let mut g = Gateway::default();
+        let now = Instant::now();
+        g.record(Some(Issue::Connect), now);
+        assert_eq!(g.blocked(now), None);
+        let later = now + FAILURE_WINDOW + Duration::from_secs(1);
+        g.record(Some(Issue::Timeout), later);
+        assert_eq!(g.blocked(later), None);
+        g.record(None, later);
+        g.record(Some(Issue::Reset), later);
+        assert_eq!(g.blocked(later), None);
+        g.record(Some(Issue::Http(429)), later);
+        g.reachable(later);
+        g.record(None, later);
+        assert_eq!(
+            g.blocked(later + Duration::from_secs(59)),
+            Some(Issue::Http(429))
+        );
+        assert_eq!(g.blocked(later + Duration::from_secs(61)), None);
+    }
+    #[test]
+    fn prewarm_does_not_penalize_a_timeout_but_obeys_rate_limits() {
+        let states = [
+            Mutex::new(Gateway::default()),
+            Mutex::new(Gateway::default()),
+        ];
+        let mut pass = GatewayPass::new(&|| true);
+        pass.speculative = true;
+        for failure in [Issue::Timeout, Issue::Http(429)] {
+            let out = try_hosts(&states, &mut pass, |i, _| {
+                assert_eq!(i, 0);
+                Err(failure)
+            });
+            assert_eq!(out.unwrap_err(), failure);
+            let g = states[0].lock().unwrap();
+            assert!(g.last_failure.is_none());
+            assert_eq!(
+                g.blocked(Instant::now()),
+                (failure == Issue::Http(429)).then_some(failure)
+            );
+        }
+    }
+    #[test]
+    fn cancelled_pass_cannot_cool_down_a_gateway() {
+        let states = [
+            Mutex::new(Gateway::default()),
+            Mutex::new(Gateway::default()),
+        ];
+        let active = std::cell::Cell::new(true);
+        let check = || active.get();
+        let mut pass = GatewayPass::new(&check);
+        let _ = try_hosts(&states, &mut pass, |i, _| {
+            assert_eq!(i, 0);
+            active.set(false);
+            Err(Issue::Timeout)
+        });
+        assert!(states[0].lock().unwrap().last_failure.is_none());
+    }
+    #[test]
+    fn slow_metadata_response_survives_old_five_second_limit() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 512];
+            stream.read(&mut buf).unwrap();
+            std::thread::sleep(Duration::from_millis(6100));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = read_json(client.get(format!("http://{addr}/metadata")));
+        t.join().unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({}));
+        assert_eq!(RESOLVE_TIMEOUT, Duration::from_secs(12));
     }
     #[test]
     fn respect_denials_and_rate_limits() {
@@ -343,7 +567,7 @@ mod gateway_tests {
                 Mutex::new(Gateway::default()),
                 Mutex::new(Gateway::default()),
             ];
-            let result = try_hosts(&states, |i, _| {
+            let result = try_hosts(&states, &mut GatewayPass::new(&|| true), |i, _| {
                 assert_eq!(i, 0);
                 Err(err)
             });
@@ -394,8 +618,8 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
 
 #[path = "playback.rs"]
 mod playback;
-pub(crate) use playback::{libraries,fetch_with_library};
 pub use playback::download_source;
+pub(crate) use playback::{fetch_with_library, libraries, prewarm, sources};
 
 pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
     if song.platform == Platform::Local {

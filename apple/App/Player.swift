@@ -217,15 +217,17 @@ final class Player: NSObject, ObservableObject {
     }
     func select(_ op:String,_ index:Int = 0) {
         let result = Core.call(op,["key":list,"i":index])
-        guard let track = result["current"] as? Object else { message = "请先选择歌曲"; return }
+        guard var track = result["current"] as? Object else { message = "请先选择歌曲"; return }
         stamp += 1; segment += 1
         let token = stamp
         node.stop(); engine.stop(); file = nil
         playing = false; loading = true; state = result; progress = 0; length = 0; lines = []
         publish()
+        track["request"] = Core.call("source_begin")["request"]
+        let requestedTrack = track
         Core.network.cancelAllOperations()
         Core.network.addOperation {
-            let audio = Core.call("audio",track)
+            let audio = Core.call("audio",requestedTrack)
             DispatchQueue.main.async {
                 guard self.stamp == token else { return }
                 self.loading = false
@@ -245,7 +247,7 @@ final class Player: NSObject, ObservableObject {
             }
         }
         DispatchQueue.global(qos:.utility).async {
-            let l = Core.call("lyrics",track).rows("lines")
+            let l = Core.call("lyrics",requestedTrack).rows("lines")
             DispatchQueue.main.async { if self.stamp == token { self.lines = l } }
         }
     }
@@ -263,9 +265,14 @@ final class Player: NSObject, ObservableObject {
         }
         if play { resume() } else { publish() }
     }
+    private var lastWarmSecond = -1
     func tick() {
         if playing,let now = node.lastRenderTime,let t = node.playerTime(forNodeTime:now) {
             progress = min(length,offset + Double(t.sampleTime)/t.sampleRate)
+            if progress.isFinite, length.isFinite, Int(progress) != lastWarmSecond {
+                lastWarmSecond = Int(progress)
+                _ = Core.call("warm",["pos":Int(progress),"total":Int(length)])
+            }
         }
     }
     func resume() {

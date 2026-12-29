@@ -227,15 +227,15 @@ public class MainActivity extends Activity {
   LinearLayout l=new LinearLayout(this);
   l.setOrientation(LinearLayout.VERTICAL);l.setPadding(dp(20),dp(8),dp(20),0);
   EditText url=new EditText(this),key=new EditText(this);
-  url.setHint("https://music.example.com");url.setSingleLine();url.setText(saved);
-  key.setHint(index==0?"OpenSubsonic API Key":"Jellyfin Access Token");
+  url.setHint(index==2?"https://music.example.com/catalog.json":"https://music.example.com");url.setSingleLine();url.setText(saved);
+  key.setHint(index==2?"Bearer 令牌（公开目录可留空）":index==0?"OpenSubsonic API Key":"Jellyfin Access Token");
   key.setSingleLine();key.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
   key.setSaveEnabled(false);
   l.addView(url);l.addView(key);
   AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(name).setView(l)
    .setPositiveButton("测试并保存",(d,x)->{
      String u=url.getText().toString().trim(),k=key.getText().toString().trim();
-     if(u.isEmpty()||k.isEmpty()){toast("请输入服务器地址和访问密钥");return;}
+     if(u.isEmpty()||(index!=2&&k.isEmpty())){toast("请输入服务器地址和访问密钥");return;}
      saveLibrary(index,u,k);
    }).setNegativeButton("取消",null);
   if(!saved.isEmpty())b.setNeutralButton("断开",(d,x)->saveLibrary(index,"",""));
@@ -255,13 +255,14 @@ public class MainActivity extends Activity {
   head("播放");
   setting("播放音质","quality",new String[]{"标准 128 kbps","高品质 320 kbps","无损 FLAC"},state.optInt("quality"));
   setting("均衡器","preset",EQ,state.optInt("preset"));
-  head("备用音源");
-  tile("自动切换","解析失败后尝试已导入的本地音乐、缓存，再按顺序尝试个人曲库","已开启",()->toast("可在音乐库导入同版本本地歌曲"));
-  for(int n=0;n<2;n++){
+  sourcePanel();
+  tile("音源诊断","本次运行的连接及音频校验结果","查看",this::sourceLog);
+  head("曲库连接（可选）");
+  for(int n=0;n<3;n++){
     final int i=n;
-    String name=i==0?"Navidrome":"Jellyfin";
+    String name=i==2?"自定义 HTTPS 曲库":i==0?"Navidrome":"Jellyfin";
     String saved=call("library_address","",i).optString("url");
-    tile(name,saved.isEmpty()?"未连接":saved,saved.isEmpty()?"连接":"管理",()->libraryDialog(i,name,saved));
+    tile(name,saved.isEmpty()?(i==2?"填写授权曲库的 JSON 地址":"未连接"):saved,saved.isEmpty()?"连接":"管理",()->libraryDialog(i,name,saved));
   }
   head("歌曲下载");
   setting("下载格式","download_format",Downloads.FORMATS,state.optInt("download_format"));
@@ -276,10 +277,109 @@ public class MainActivity extends Activity {
   tile("版本 "+versionName+" · "+abi,checking?"正在连接 GitHub…":updateStatus.isEmpty()?"当前构建 "+versionCode:updateStatus,checking?"检查中…":"检查更新",this::checkUpdate);
   tile("系统媒体控制","在系统中管理通知和锁屏显示","管理",()->startActivity(new Intent("android.settings.APP_NOTIFICATION_SETTINGS").putExtra("android.provider.extra.APP_PACKAGE",getPackageName())));
  }
+ final HashSet<Integer> testingSources=new HashSet<>();
+ final HashMap<Integer,TextView> sourceLabels=new HashMap<>();
+ long sourceTick;
+ void refreshSources(){
+  if(isDestroyed()||tab!=3||full)return;
+  int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));
+ }
+ void sourceEdit(int id,String action){
+  JSONObject result=call("sources",obj("action",action,"i",id));
+  if(result.has("error"))toast(result.optString("error"));
+  else if(action.equals("forget"))toast("已清除成功记录，保留手动选择");
+  refreshSources();
+ }
+ void sourceProbe(int id){
+  if(!testingSources.add(id))return;
+  refreshSources();
+  io.execute(()->{
+   JSONObject result=call("sources",obj("action","test","i",id));
+   runOnUiThread(()->{
+    testingSources.remove(id);
+    if(isDestroyed())return;
+    if(result.has("error"))toast(result.optString("error"));
+    refreshSources();
+   });
+  });
+ }
+ void sourceLog(){
+  String log=call("sources",obj("action","log")).optString("log");
+  AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle("音源诊断 · 本次运行（UTC）")
+   .setMessage(log.isEmpty()?"暂无记录，请先测试音源或播放歌曲。":log)
+   .setNegativeButton("关闭",null);
+  if(!log.isEmpty()){
+   dialog.setPositiveButton("复制",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("音源诊断",log)));
+   dialog.setNeutralButton("清空",(d,w)->call("sources",obj("action","clear_log")));
+  }
+  dialog.show();
+ }
+ void sourcePanel(){
+  head("音源管理");
+  boolean warm=call("sources").optBoolean("warm",true);
+  LinearLayout warmRow=row();
+  put(warmRow,pair("预热下一首","提前查询默认音源，不下载音频"),0,56,1);
+  put(warmRow,button(warm?"已开启":"已关闭",warm,()->sourceEdit(0,warm?"warm_off":"warm_on")),80,40,0);
+  put(body,warmRow,-1,60,0);
+  TextView info=label("优先尝试单曲指定和上次成功的音源，再按列表顺序切换。公开目录按歌名或歌手查找公有领域及 CC0 录音。",12,dim,false);
+  info.setSingleLine(false);put(body,info,-1,-2,0);gap(8);
+  JSONArray rows=call("sources").optJSONArray("rows");
+  if(rows==null)return;
+  sourceLabels.clear();
+  for(int n=0;n<rows.length();n++){
+   JSONObject r=rows.optJSONObject(n);
+   int id=r.optInt("id"),pos=n;
+   boolean enabled=r.optBoolean("enabled"),connected=r.optBoolean("connected");
+   String name=r.optString("name");
+   LinearLayout l=row();
+   LinearLayout meta=pair((n+1)+"  "+name,testingSources.contains(id)?"测试中…":r.optString("status"));
+   sourceLabels.put(id,(TextView)meta.getChildAt(1));
+   put(l,meta,0,-2,1);
+   TextView toggleSource=button(enabled?"已开启":"已关闭",enabled,()->sourceEdit(id,enabled?"disable":"enable"));
+   toggleSource.setContentDescription(name+(enabled?" 已开启":" 已关闭"));put(l,toggleSource,65,38,0);
+   Runnable more=()->{
+    ArrayList<String> actions=new ArrayList<>();
+    if(enabled&&connected&&!testingSources.contains(id))actions.add("测试连接");
+    if(pos>0)actions.add("上移");
+    if(pos+1<rows.length())actions.add("下移");
+    new AlertDialog.Builder(this).setTitle(name).setItems(actions.toArray(new String[0]),(d,i)->{
+     String a=actions.get(i);
+     if(a.equals("测试连接"))sourceProbe(id);else sourceEdit(id,a.equals("上移")?"up":"down");
+    }).setNegativeButton("取消",null).show();
+   };
+   TextView extra=button("⋯",false,more);extra.setContentDescription(name+" 排序和连接测试");
+   put(l,new View(this),6,1,0);put(l,extra,42,38,0);
+   l.setOnClickListener(v->more.run());
+  }
+  LinearLayout links=box(false);put(body,links,-1,44,0);
+  put(links,button("恢复默认顺序",false,()->sourceEdit(0,"reset")),0,40,1);
+  put(links,new View(this),8,1,0);
+  put(links,button("清除成功记录",false,()->sourceEdit(0,"forget")),0,40,1);
+ }
+ void chooseSource(JSONObject song,String k,int idx){
+  JSONArray rows=call("sources",obj("song",song)).optJSONArray("rows");
+  if(rows==null){toast("无法读取音源");return;}
+  ArrayList<String> names=new ArrayList<>();ArrayList<Integer> ids=new ArrayList<>();
+  int selected=0;names.add("自动选择");ids.add(-1);
+  for(int n=0;n<rows.length();n++){
+   JSONObject r=rows.optJSONObject(n);
+   if(!r.optBoolean("enabled")||!r.optBoolean("connected"))continue;
+   if(r.optBoolean("selected"))selected=ids.size();
+   names.add(r.optString("name")+(r.optBoolean("last")?" · 上次成功":""));
+   ids.add(r.optInt("id"));
+  }
+  new AlertDialog.Builder(this).setTitle("切换音源并播放").setSingleChoiceItems(names.toArray(new String[0]),selected,(d,i)->{
+   d.dismiss();int id=ids.get(i);
+   JSONObject reply=call("sources",obj("song",song,"action",id<0?"auto":"choose","i",id));
+   if(reply.has("error"))toast(reply.optString("error"));else Playback.send(this,"play",k,idx);
+  }).setNegativeButton("取消",null).show();
+ }
  void actions(JSONObject s,String k,int idx){
-  String[] options=k.equals("local")?new String[]{"播放","下载 · "+Downloads.description(state),"从本地列表移除"}:new String[]{"播放","下载 · "+Downloads.description(state)};
-  new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(options,(d,i)->{
-   if(i==0)Playback.send(this,"play",k,idx);else if(i==1)export(s);else remove(k,idx);
+  ArrayList<String> options=new ArrayList<>(Arrays.asList("播放","下载 · "+Downloads.description(state)));
+  if(!text(s,"platform").equals("Local"))options.add("切换音源");
+  if(k.equals("local"))options.add("从本地列表移除");
+  new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(options.toArray(new String[0]),(d,i)->{
+   if(i==0)Playback.send(this,"play",k,idx);else if(i==1)export(s);else if(options.get(i).equals("切换音源"))chooseSource(s,k,idx);else remove(k,idx);
   }).setNegativeButton("取消",null).show();
  }
  void folderOptions(){
@@ -382,6 +482,14 @@ public class MainActivity extends Activity {
  void tick(){
   if(!Playback.failure.isEmpty()){toast(Playback.failure);Playback.failure="";}
   if(revision!=Playback.revision){int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));return;}
+  if(tab==3&&!full&&SystemClock.elapsedRealtime()-sourceTick>=1000){
+   sourceTick=SystemClock.elapsedRealtime();
+   JSONArray rows=call("sources").optJSONArray("rows");
+   if(rows!=null)for(int n=0;n<rows.length();n++){
+    JSONObject row=rows.optJSONObject(n);int id=row.optInt("id");TextView v=sourceLabels.get(id);
+    if(v!=null&&!testingSources.contains(id))v.setText(row.optString("status"));
+   }
+  }
   if(toggle==null)return;
   Playback p=Playback.live;boolean playing=p!=null&&p.want;
   toggle.setImageResource(playing?R.drawable.pause:R.drawable.play);toggle.setContentDescription(playing?"暂停":"播放");

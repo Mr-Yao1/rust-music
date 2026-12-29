@@ -1,4 +1,10 @@
 import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 import UniformTypeIdentifiers
 
 @main
@@ -127,6 +133,14 @@ struct Home: View {
         .onAppear { p.checkIfDue() }
         .onChange(of:scenePhase) { phase in if phase == .active { p.checkIfDue() } }
         .onChange(of:p.searching){ active in if !active {page = 1} }
+        .confirmationDialog("切换音源并播放",isPresented:$showSources,titleVisibility:.visible) {
+            Button(choices.contains(where: {$0.flag("selected")}) ? "自动选择" : "✓ 自动选择"){playSource(nil)}
+            ForEach(choices.indices,id:\.self) { i in
+                let row = choices[i]
+                Button((row.flag("selected") ? "✓ " : "") + row.str("name") + (row.flag("last") ? " · 上次成功" : "")){playSource(row.int("id"))}
+            }
+            Button("取消",role:.cancel){}
+        }
         .sheet(isPresented:$showPlayer){NowPlaying(p:p)}
         .alert("检查更新",isPresented:$p.showUpdate) {
             if let url = p.projectURL {
@@ -211,8 +225,27 @@ struct Home: View {
             }.panel().contextMenu {options(s,i)}
         }
     }
+    @State private var showSources = false
+    @State private var selectedIndex = 0
+    @State private var selectedSong:Object = [:]
+    @State private var choices:[Object] = []
+    private func playSource(_ id:Int?) {
+        guard p.songs.indices.contains(selectedIndex), p.songs[selectedIndex].str("id") == selectedSong.str("id"),
+            p.songs[selectedIndex].str("platform") == selectedSong.str("platform") else { p.message = "列表已更新，请重新选择"; return }
+        let reply = Core.call("sources",["song":selectedSong,"i":id ?? 0,"action":id == nil ? "auto" : "choose"])
+        if reply.str("error").isEmpty { p.select("play",selectedIndex) }
+        else { p.message = reply.str("error") }
+    }
     @ViewBuilder func options(_ song:Object,_ idx:Int) -> some View {
         Button("播放"){p.select("play",idx)}
+        if song.str("platform") != "Local" {
+            Button("切换音源") {
+                selectedIndex = idx
+                selectedSong = song
+                choices = Core.call("sources",["song":song]).rows("rows").filter { $0.flag("enabled") && $0.flag("connected") }
+                showSources = true
+            }
+        }
         Button(p.downloadLabel){p.download(song)}
         if p.list == "local" {Button("从本地列表移除",role:.destructive){p.change("remove",idx,"local")}}
     }
@@ -297,9 +330,12 @@ struct SettingsPanel:View {
             Button("恢复默认目录"){UserDefaults.standard.removeObject(forKey:"downloadBookmark");p.directory = Core.standardFolder.lastPathComponent}
         }
         Section {
-            Text("备用音源").font(.headline).padding(.top)
-            Text("播放失败后自动尝试本地音乐、缓存及下列个人曲库。访问密钥保存在钥匙串。").font(.caption).foregroundStyle(.secondary)
-            ForEach(0..<2,id:\.self) { i in LibraryRow(index:i) }
+            Text("音源管理").font(.headline).padding(.top)
+            SourcePanel()
+            SourceLog()
+            Text("曲库连接（可选）").font(.headline)
+            Text("个人曲库访问密钥保存在钥匙串。").font(.caption).foregroundStyle(.secondary)
+            ForEach(LibraryVault.names.indices,id:\.self) { i in LibraryRow(index:i) }
         }
         Text("关于 Rust Music").font(.headline).padding(.top)
         HStack {
@@ -336,7 +372,7 @@ struct LibraryRow:View {
     private func save(_ remove: Bool) {
         let server = remove ? "" : url.trimmingCharacters(in:.whitespacesAndNewlines)
         let secret = remove ? "" : token.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard remove || (!server.isEmpty && !secret.isEmpty) else {notice = "请输入地址和密钥";return}
+        guard remove || (!server.isEmpty && (index == 2 || !secret.isEmpty)) else {notice = "请输入地址和密钥";return}
         busy = true
         token = ""
         notice = ""
@@ -356,9 +392,10 @@ struct LibraryRow:View {
                 Spacer()
                 Text(connected ? "已连接" : "未连接").font(.caption).foregroundStyle(.secondary)
             }
-            TextField("https://music.example.com",text:$url)
+            if index == 2 { Text("填写授权曲库 JSON 地址，公开目录可以留空令牌。").font(.caption).foregroundStyle(.secondary) }
+            TextField(index == 2 ? "https://music.example.com/catalog.json" : "https://music.example.com",text:$url)
                 .autocorrectionDisabled().textFieldStyle(.roundedBorder)
-            SecureField(index == 0 ? "OpenSubsonic API Key" : "Jellyfin Access Token",text:$token)
+            SecureField(index == 2 ? "Bearer 令牌（可选）" : (index == 0 ? "OpenSubsonic API Key" : "Jellyfin Access Token"),text:$token)
                 .textFieldStyle(.roundedBorder)
             HStack {
                 Button("测试并保存"){save(false)}.buttonStyle(.borderedProminent)
@@ -367,5 +404,92 @@ struct LibraryRow:View {
             }
             if !notice.isEmpty {Text(notice).font(.caption).foregroundStyle(.secondary)}
         }.disabled(busy).panel().onAppear {refresh()}
+    }
+}
+
+struct SourcePanel:View {
+    @State private var warm = true
+    @State private var rows:[Object] = []
+    @State private var testing = Set<Int>()
+    @State private var notice = ""
+    private func reload() {
+        let state = Core.call("sources")
+        rows = state.rows("rows")
+        warm = state.flag("warm")
+    }
+    private func edit(_ action:String,_ id:Int = 0) {
+        let result = Core.call("sources",["action":action,"i":id])
+        notice = result.str("error")
+        if notice.isEmpty {
+            rows = result.rows("rows")
+            warm = result.flag("warm")
+            if action == "forget" { notice = "已清除成功记录，保留手动选择" }
+        }
+    }
+    private func probe(_ id:Int) {
+        testing.insert(id)
+        notice = ""
+        DispatchQueue.global(qos:.utility).async {
+            let result = Core.call("sources",["action":"test","i":id])
+            DispatchQueue.main.async {
+                testing.remove(id)
+                notice = result.str("error")
+                reload()
+            }
+        }
+    }
+    private func source(_ r:Object,_ pos:Int) -> some View {
+        let id = r.int("id")
+        let enabled = r.flag("enabled")
+        return VStack(alignment:.leading,spacing:8) {
+            Toggle(isOn:Binding(get:{enabled},set:{ on in edit(on ? "enable" : "disable",id) })) {
+                Text("\(pos + 1)   \(r.str("name"))").font(.headline)
+            }.toggleStyle(.switch)
+            HStack {
+                Text(testing.contains(id) ? "测试中…" : r.str("status")).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("测试"){probe(id)}.disabled(!enabled || !r.flag("connected") || testing.contains(id))
+                Button {edit("up",id)} label:{Image(systemName:"arrow.up")}.disabled(pos == 0).accessibilityLabel("上移")
+                Button {edit("down",id)} label:{Image(systemName:"arrow.down")}.disabled(pos + 1 == rows.count).accessibilityLabel("下移")
+            }.buttonStyle(.bordered)
+        }.panel()
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            Toggle("预热下一首",isOn:Binding(get:{warm},set:{edit($0 ? "warm_on" : "warm_off")}))
+            Text("提前查询默认音源的播放地址，不下载音频。").font(.caption).foregroundStyle(.secondary)
+            Text("优先尝试单曲指定和上次成功的音源，再按列表顺序切换。公开目录按歌名或歌手查找公有领域及 CC0 录音。").font(.caption).foregroundStyle(.secondary)
+            ForEach(rows.indices,id:\.self) { i in source(rows[i],i) }
+            HStack {
+                Button("恢复默认顺序"){edit("reset")}
+                Button("清除成功记录"){edit("forget")}
+            }.buttonStyle(.bordered)
+            if !notice.isEmpty {Text(notice).font(.caption)}
+        }.onAppear {reload()}.onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()) { _ in reload() }
+    }
+}
+
+struct SourceLog: View {
+    @State private var log = ""
+    @State private var expanded = false
+    private func read(_ action:String = "log") { log = Core.call("sources",["action":action]).str("log") }
+    var body:some View {
+        DisclosureGroup("音源诊断 · 本次运行（UTC）",isExpanded:$expanded) {
+            VStack(alignment:.leading,spacing:8) {
+                HStack {
+                    Button("刷新"){ read() }
+                    Button("复制") {
+                        #if os(macOS)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(log,forType:.string)
+                        #else
+                        UIPasteboard.general.string = log
+                        #endif
+                    }.disabled(log.isEmpty)
+                    Button("清空"){ read("clear_log") }.disabled(log.isEmpty)
+                }.buttonStyle(.bordered)
+                Text(log.isEmpty ? "暂无记录，请先测试音源或播放歌曲。" : log).font(.caption).textSelection(.enabled)
+            }.padding(.top,6)
+        }.onChange(of:expanded){ show in if show {read()} }.panel()
     }
 }

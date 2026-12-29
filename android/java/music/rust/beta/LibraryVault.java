@@ -39,7 +39,7 @@ final class LibraryVault {
     static synchronized void restore(Context c){
         if(loaded)return;
         loaded=true;
-        for(int i=0;i<2;i++)try{restoreOne(c,i);}catch(Exception ignored){}
+        for(int i=0;i<3;i++)try{restoreOne(c,i);}catch(Exception ignored){}
     }
     static synchronized String change(Context c,int i,String url,String token){
         JSONObject arg=Core.obj("i",i,"url",url,"key",token);

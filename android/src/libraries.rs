@@ -1,18 +1,21 @@
-//! Optional personal media servers. Only run after the normal playback routes fail.
+//! Optional personal media servers. Managed by the shared playback scheduler.
 //! Never send library credentials to a resolver or follow redirects with credentials.
-use super::{atomic, inspect, score, storage, Client, PathBuf, Platform, Song, MAX};
+use super::sources::{self, Problem, Work};
+#[cfg(test)]
+use super::{atomic, PathBuf};
+use super::{inspect, score, Client, Platform, Song, MAX};
 use reqwest::{blocking::RequestBuilder, redirect::Policy, Url};
 use serde_json::Value;
 use std::{io::Read, sync::RwLock, time::Duration};
 
-pub const NAMES: [&str; 2] = ["Navidrome", "Jellyfin"];
+pub const NAMES: [&str; 3] = ["Navidrome", "Jellyfin", "自定义 HTTPS 曲库"];
 #[derive(Clone)]
 struct Server {
     base: Url,
     key: String,
     index: usize,
 }
-static SOURCES: RwLock<[Option<Server>; 2]> = RwLock::new([None, None]);
+static SOURCES: RwLock<[Option<Server>; 3]> = RwLock::new([None, None, None]);
 const BAD: &str = "请使用 HTTPS 服务器地址和有效的个人访问密钥";
 const NETWORK: &str = "服务器连接失败，请检查地址和证书";
 const AUTH: &str = "个人曲库认证失败，请检查密钥与权限";
@@ -39,7 +42,7 @@ impl Server {
             || base.password().is_some()
             || base.query().is_some()
             || base.fragment().is_some()
-            || key.is_empty()
+            || (index != 2 && key.is_empty())
             || key.len() > 2048
             || !key
                 .bytes()
@@ -87,6 +90,85 @@ impl Server {
             Ok(v)
         }
     }
+    // The catalog can be an ordinary hosted JSON file. Never send a search query or forward a bearer token across origins.
+    fn catalog_request(&self, c: &Client, url: Url) -> Res<RequestBuilder> {
+        if url.origin() != self.base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(BAD);
+        }
+        let req = c.get(url);
+        Ok(if self.key.is_empty() {
+            req
+        } else {
+            req.bearer_auth(&self.key)
+        })
+    }
+    fn catalog(&self, c: &Client) -> Res<Value> {
+        let data = self.json(self.catalog_request(c, self.base.clone())?)?;
+        let tracks = data
+            .get("tracks")
+            .and_then(Value::as_array)
+            .ok_or("自定义接口须返回 tracks 数组")?;
+        if tracks.len() > 5000 {
+            return Err("曲库超过 5000 项");
+        }
+        if !tracks.is_empty() && !tracks.iter().any(|v| self.entry(v).is_some()) {
+            return Err("没有有效录音，请检查授权标记、时长及同源音频地址");
+        }
+        Ok(data)
+    }
+    fn entry(&self, v: &Value) -> Option<(Song, Url)> {
+        if !matches!(v["license"].as_str()?, "cc0" | "pdm")
+            && !(v["license"] == "personal" && !self.key.is_empty())
+        {
+            return None;
+        }
+        let url = self.base.join(v["url"].as_str()?).ok()?;
+        if url.origin() != self.base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let title = v["title"].as_str()?.trim();
+        let artist = v["artist"].as_str()?.trim();
+        let duration = v["duration"].as_u64()?;
+        if title.is_empty() || artist.is_empty() || duration == 0 {
+            return None;
+        }
+        Some((
+            Song {
+                title: title.into(),
+                artist: artist.into(),
+                album: v["album"].as_str().unwrap_or_default().into(),
+                duration_secs: duration,
+                platform: Platform::Local,
+                id: String::new(),
+                cover_url: None,
+            },
+            url,
+        ))
+    }
+    fn pick(&self, data: &Value, s: &Song) -> Res<String> {
+        if s.duration_secs == 0 {
+            return Err(NOMATCH);
+        }
+        data["tracks"]
+            .as_array()
+            .ok_or(FORMAT)?
+            .iter()
+            .filter_map(|v| {
+                let (candidate, url) = self.entry(v)?;
+                Some((score(s, &candidate)?, url.to_string()))
+            })
+            .max_by_key(|v| v.0)
+            .map(|v| v.1)
+            .ok_or(NOMATCH)
+    }
     fn user(&self, c: &Client) -> Res<String> {
         let v = self.json(self.request(c, "Users/Me"))?;
         v["Id"]
@@ -96,6 +178,9 @@ impl Server {
             .ok_or(AUTH)
     }
     fn ping(&self, c: &Client) -> Res<()> {
+        if self.index == 2 {
+            return self.catalog(c).map(|_| ());
+        }
         if self.index == 0 {
             self.json(self.request(c, "rest/ping.view"))?;
         } else {
@@ -104,6 +189,9 @@ impl Server {
         Ok(())
     }
     fn search(&self, c: &Client, s: &Song) -> Res<String> {
+        if self.index == 2 {
+            return self.pick(&self.catalog(c)?, s);
+        }
         let list = if self.index == 0 {
             let req = self.request(c, "rest/search3.view").query(&[
                 ("query", s.title.as_str()),
@@ -128,9 +216,15 @@ impl Server {
         };
         select(s, &list, self.index)
     }
-    fn fetch(&self, c: &Client, s: &Song) -> Res<(Vec<u8>, &'static str)> {
+    fn fetch(&self, c: &Client, s: &Song, work: Option<&Work>) -> Res<(Vec<u8>, &'static str)> {
         let id = self.search(c, s)?;
-        let request = if self.index == 0 {
+        let mut permit = match work {
+            Some(w) => Some(w.acquire().ok_or(NETWORK)?),
+            None => None,
+        };
+        let request = if self.index == 2 {
+            self.catalog_request(c, Url::parse(&id).map_err(|_| BAD)?)?
+        } else if self.index == 0 {
             self.request(c, "rest/stream.view")
                 .query(&[("id", id.as_str()), ("format", "raw")])
         } else {
@@ -150,7 +244,14 @@ impl Server {
         if data.len() as u64 > MAX || size.is_some_and(|n| n != data.len() as u64) {
             return Err(FORMAT);
         }
-        inspect(data, s.duration_secs).map_err(|_| "版本时长不符或文件损坏")
+        let result = inspect(data, s.duration_secs).map_err(|e| {
+            sources::note(NAMES[self.index], &e);
+            "版本时长不符或文件损坏"
+        })?;
+        if let Some(g) = permit.as_mut() {
+            **g = true;
+        }
+        Ok(result)
     }
 }
 fn send(req: RequestBuilder) -> Res<reqwest::blocking::Response> {
@@ -213,7 +314,7 @@ fn select(target: &Song, list: &Value, index: usize) -> Res<String> {
 }
 #[allow(dead_code)]
 pub fn test(index: usize, url: &str, key: &str) -> Res<()> {
-    if index >= 2 {
+    if index >= NAMES.len() {
         return Err(BAD);
     }
     if url.is_empty() && key.is_empty() {
@@ -236,6 +337,7 @@ pub fn connect(index: usize, base: &str, key: &str, test: bool) -> Res<()> {
         .map_err(|_| NETWORK)?
         .get_mut(index)
         .ok_or(BAD)? = value;
+    sources::reconnect(index);
     Ok(())
 }
 pub fn address(index: usize) -> String {
@@ -245,14 +347,32 @@ pub fn address(index: usize) -> String {
         .and_then(|s| s.get(index)?.as_ref().map(|v| v.base.to_string()))
         .unwrap_or_default()
 }
-pub(super) fn fallback(song: &Song, reason: String) -> Result<(PathBuf, String), String> {
-    let servers = SOURCES.read().map_err(|_| reason.clone())?.clone();
-    if servers.iter().all(Option::is_none) {
-        return Err(reason);
-    }
-    let c = client().map_err(|_| NETWORK)?;
-    try_servers(&c, &servers, song, reason, &storage::cache_dir())
+fn configured(index: usize) -> Res<Server> {
+    SOURCES
+        .read()
+        .map_err(|_| NETWORK)?
+        .get(index)
+        .and_then(Clone::clone)
+        .ok_or(BAD)
 }
+pub(super) fn probe(index: usize) -> Res<()> {
+    configured(index)?.ping(&client()?)
+}
+pub(super) fn audio(
+    index: usize,
+    song: &Song,
+    work: &Work,
+) -> Result<(Vec<u8>, &'static str), Problem> {
+    let server = configured(index).map_err(Problem::failed)?;
+    server
+        .fetch(&client().map_err(Problem::failed)?, song, Some(work))
+        .map_err(|e| match e {
+            NOMATCH => Problem::missing(),
+            AUTH => Problem(sources::Outcome::Neutral, e.into()),
+            _ => Problem::failed(e),
+        })
+}
+#[cfg(test)]
 fn try_servers(
     c: &Client,
     servers: &[Option<Server>],
@@ -262,7 +382,7 @@ fn try_servers(
 ) -> Result<(PathBuf, String), String> {
     let mut errors = vec![reason];
     for server in servers.iter().flatten() {
-        match server.fetch(c, song) {
+        match server.fetch(c, song, None) {
             Ok((bytes, ext)) => {
                 let p = dir.join(format!(
                     "{}~library{}.{ext}",
@@ -297,6 +417,11 @@ mod tests {
                 assert!(req.starts_with(&format!("GET /{expected}")));
                 if index == 0 {
                     assert!(req.contains("apiKey=test0"))
+                } else if index == 2 {
+                    assert!(req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer test2"));
+                    assert!(!req.lines().next().unwrap().contains("test2"))
                 } else {
                     assert!(req.contains("Token=\"test1\""));
                     assert!(!req.lines().next().unwrap().contains("test1"))
@@ -397,6 +522,73 @@ mod tests {
         j[0]["Album"] = json!("原版");
         j[0]["Id"] = json!("../invalid");
         assert!(select(&target(), &j, 1).is_err());
+    }
+    #[test]
+    fn custom_catalog_refuses_mismatches_and_credentials_on_other_origins() {
+        let c = client().unwrap();
+        let private = Server::new(
+            2,
+            "https://example.invalid/library/list.json",
+            "example-key",
+        )
+        .unwrap();
+        let public = Server::new(2, "https://example.invalid/library/list.json", "").unwrap();
+        let mut data = json!({"tracks":[{"title":"测试","artist":"甲","duration":180,"license":"personal","url":"track.wav"}]});
+        assert_eq!(
+            private.pick(&data, &target()).unwrap(),
+            "https://example.invalid/library/track.wav"
+        );
+        assert_eq!(public.pick(&data, &target()).unwrap_err(), NOMATCH);
+        data["tracks"][0]["license"] = json!("cc0");
+        assert!(public.pick(&data, &target()).is_ok());
+        let req = public
+            .catalog_request(&c, public.base.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!req.headers().contains_key("authorization"));
+        let req = private
+            .catalog_request(&c, private.base.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(req.headers().contains_key("authorization"));
+        assert!(req.url().query().is_none());
+        data["tracks"][0]["duration"] = json!(11);
+        assert_eq!(private.pick(&data, &target()).unwrap_err(), NOMATCH);
+        data["tracks"][0]["duration"] = json!(180);
+        for bad in [
+            "//other.invalid/a",
+            "https://example.invalid:999/a",
+            "http://example.invalid/file",
+            "file:///C:/file",
+            "https://abc@example.invalid/file",
+        ] {
+            data["tracks"][0]["url"] = json!(bad);
+            assert!(private.pick(&data, &target()).is_err());
+            assert!(private
+                .catalog_request(&c, private.base.join(bad).unwrap())
+                .is_err());
+        }
+    }
+    #[test]
+    fn custom_roundtrip_with_silent_local_fixture() {
+        let (mut srv,t)=mock(2,vec![
+          ("catalog.json",200,json!({"tracks":[{"title":"测试","artist":"甲","duration":6,"url":"sound.wav","license":"personal"}]}).to_string().into_bytes()),
+          ("sound.wav",200,super::super::tests::wav(6))]);
+        srv.base = srv.base.join("catalog.json").unwrap();
+        let mut song = target();
+        song.duration_secs = 6;
+        let c = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (bytes, ext) = srv.fetch(&c, &song, None).unwrap();
+        assert_eq!(bytes, super::super::tests::wav(6));
+        assert_eq!(ext, "wav");
+        t.join().unwrap();
     }
     #[test]
     fn keys_are_scoped() {

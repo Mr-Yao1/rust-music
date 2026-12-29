@@ -216,6 +216,30 @@ mod tests {
     #[test]
     fn cores_in_sync() {
         assert_eq!(
+            include_bytes!("prewarm.rs"),
+            include_bytes!("../android/src/prewarm.rs")
+        );
+        assert_eq!(
+            include_bytes!("prewarm.rs"),
+            include_bytes!("../apple/core/src/prewarm.rs")
+        );
+        assert_eq!(
+            include_bytes!("sources.rs"),
+            include_bytes!("../android/src/sources.rs")
+        );
+        assert_eq!(
+            include_bytes!("sources.rs"),
+            include_bytes!("../apple/core/src/sources.rs")
+        );
+        assert_eq!(
+            include_bytes!("public_audio.rs"),
+            include_bytes!("../android/src/public_audio.rs")
+        );
+        assert_eq!(
+            include_bytes!("public_audio.rs"),
+            include_bytes!("../apple/core/src/public_audio.rs")
+        );
+        assert_eq!(
             include_bytes!("libraries.rs"),
             include_bytes!("../android/src/libraries.rs")
         );
