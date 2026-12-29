@@ -14,6 +14,7 @@ pub struct Appearance {
     pub smooth: bool,
     pub speed: usize,
     pub marquee: bool,
+    pub spin_cover: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for Appearance {
             smooth: false,
             speed: 1,
             marquee: true,
+            spin_cover: true,
         }
     }
 }

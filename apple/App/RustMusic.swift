@@ -544,7 +544,7 @@ struct SourcePanel:View {
             Toggle("社区音源统计",isOn:Binding(get:{community},set:{edit($0 ? "community_on" : "community_off")}))
             Text("与已配对设备交换测速汇总。公共 P2P 加速在「设备互联」中单独设置。").font(.caption).foregroundStyle(.secondary)
             Toggle("预热下一首",isOn:Binding(get:{warm},set:{edit($0 ? "warm_on" : "warm_off")}))
-            Text("提前查询默认音源的播放地址。").font(.caption).foregroundStyle(.secondary)
+            Text("当前歌曲剩余 30 秒时，预解析下一首的播放地址。").font(.caption).foregroundStyle(.secondary)
             Toggle("提前缓冲下一首",isOn:Binding(get:{buffer},set:{edit($0 ? "buffer_on" : "buffer_off")}))
             Text("开启时同时启用预热。曲末预取开头 256 KiB，会额外消耗流量。").font(.caption).foregroundStyle(.secondary)
             Text("优先尝试单曲指定和上次成功的音源，速度接近时沿用列表顺序。公开目录按歌名或歌手查找公有领域及 CC0 录音。").font(.caption).foregroundStyle(.secondary)

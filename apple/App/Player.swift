@@ -397,7 +397,7 @@ final class Player: NSObject, ObservableObject {
             progress = min(length,offset + Double(t.sampleTime)/t.sampleRate)
             if progress.isFinite, length.isFinite, Int(progress) != lastWarmSecond {
                 lastWarmSecond = Int(progress)
-                _ = Core.call("warm",["pos":Int(progress),"total":Int(length)])
+                _ = Core.call("warm",["pos":progress,"total":length])
             }
         }
     }

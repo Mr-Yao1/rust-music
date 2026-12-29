@@ -7,8 +7,8 @@
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.7.7</string>
-<key>CFBundleVersion</key><string>70700</string>
+<key>CFBundleShortVersionString</key><string>0.7.8</string>
+<key>CFBundleVersion</key><string>70800</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 <key>NSLocalNetworkUsageDescription</key><string>发现同一网络内的公共 P2P 节点，加速公开录音传输。私人文件仅在你配对并授权后共享。</string>
 <key>NSBonjourServices</key><array><string>_rustmusic._tcp</string><string>_rmpub1._tcp</string></array>

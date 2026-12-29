@@ -17,6 +17,7 @@ pub(super) fn public_index(i: usize) -> Option<usize> {
     match i {
         1..=3 => Some(i - 1),
         7..=9 => Some(i - 4),
+        11 | 12 => Some(i - 5),
         _ => None,
     }
 }
@@ -26,7 +27,17 @@ pub(crate) fn search_open(query: &str, limit: usize) -> Vec<Song> {
     public_audio::search_open(query, limit, enabled[7], enabled[8], enabled[9])
 }
 
+pub(super) const CROSS: usize = 10;
+pub(super) fn split(song: &Song) -> bool {
+    matches!(
+        song.platform,
+        Platform::QQ | Platform::Kugou | Platform::Migu
+    )
+}
 fn direct_source(song: &Song, id: usize) -> bool {
+    if id == CROSS {
+        return split(song);
+    }
     song.platform != Platform::Open
         || match id {
             7 => song.id.starts_with("mix-"),
@@ -36,7 +47,7 @@ fn direct_source(song: &Song, id: usize) -> bool {
         }
 }
 
-pub const COUNT: usize = 10;
+pub const COUNT: usize = 13;
 // Stable IDs are persisted and shared with the Java and Swift front ends.
 pub const NAMES: [&str; COUNT] = [
     "星海在线解析",
@@ -49,8 +60,11 @@ pub const NAMES: [&str; COUNT] = [
     "ccMixter",
     "National Jukebox",
     "Keynata Commons",
+    "跨平台匹配 · 酷我 / GD",
+    "Audius",
+    "hearthis.at",
 ];
-const ORDER: [usize; COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const ORDER: [usize; COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const HEDGE: Duration = Duration::from_millis(850);
 const COOL: Duration = Duration::from_secs(60);
 const SAVE: &str = "无法保存音源设置";
@@ -91,6 +105,9 @@ impl Config {
                 true,
                 true,
                 old.contains(&true),
+                old.contains(&true),
+                old.contains(&true),
+                true,
                 old.contains(&true),
                 old.contains(&true),
             ],
@@ -228,25 +245,36 @@ fn decode(bytes: &[u8]) -> Option<Config> {
     // Validate the old IDs before appending new ones. Never reinterpret a corrupt
     // preference as a request to send metadata to a newly introduced service.
     let n = v.get("order")?.as_array()?.len();
-    if !matches!(n, 6 | 7 | 9 | COUNT) || n != v.get("enabled")?.as_array()?.len() {
+    if !matches!(n, 6 | 7 | 9 | 10 | COUNT) || n != v.get("enabled")?.as_array()?.len() {
         return None;
     }
     let public = v["enabled"].as_array()?[1..4]
         .iter()
         .any(|f| f.as_bool() == Some(true));
+    let online = v["enabled"][0].as_bool()?;
     for i in n..COUNT {
         v["order"].as_array_mut()?.push(i.into());
-        v["enabled"].as_array_mut()?.push((i == 6 || public).into());
+        v["enabled"]
+            .as_array_mut()?
+            .push((if i == CROSS { online } else { i == 6 || public }).into());
     }
     let c = serde_json::from_value::<Config>(v).ok()?;
     (c.valid() && c.pins.values().all(|i| *i < n) && c.recent.iter().all(|(_, i)| *i < n))
         .then_some(c)
 }
 fn path() -> std::path::PathBuf {
-    storage::cache_dir().with_file_name("sources.json")
+    storage::cache_dir().with_file_name("sources-v2.json")
 }
 fn load() -> Config {
-    match fs::read(path()) {
+    // Leave v0.7.7 preferences readable if a preview user goes back.
+    let file = path();
+    match fs::read(&file).or_else(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            fs::read(file.with_file_name("sources.json"))
+        } else {
+            Err(err)
+        }
+    }) {
         Ok(b) => decode(&b).unwrap_or_else(closed),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::new(public_audio::settings()),
         Err(_) => closed(),
@@ -304,6 +332,9 @@ pub fn choose(song: &Song, id: Option<usize>) -> Result<(), String> {
     if song.platform == Platform::Open {
         return Err("开放曲库录音使用原始来源".into());
     }
+    if id == Some(CROSS) && !split(song) {
+        return Err("此曲目已包含独立线路".into());
+    }
     if id.is_some_and(|i| !connected(i)) {
         return Err("请先连接曲库".into());
     }
@@ -313,7 +344,7 @@ pub fn choose(song: &Song, id: Option<usize>) -> Result<(), String> {
 }
 fn connected(i: usize) -> bool {
     match i {
-        0..=3 | 7..=9 => true,
+        0..=3 | 7..=12 => true,
         4..=6 => !libraries::address(i - 4).is_empty(),
         _ => false,
     }
@@ -472,6 +503,17 @@ pub(super) fn plan(song: &Song) -> (Vec<usize>, bool) {
             ready[i] && direct_source(song, i) && health[i].remaining(now) == 0
         }),
     );
+    // Only adjust ties in smart mode. Pins, validated results, health and
+    // user-defined fixed order still take precedence.
+    if split(song) && !c.fixed_order {
+        list.sort_by_key(|&id| match id {
+            0 => 0,
+            CROSS => 1,
+            4..=6 => 2,
+            11 | 12 => 3,
+            _ => 4,
+        });
+    }
     rank(&mut list, &c, &key, &health, now);
     let manual = c.pins.get(&key).is_some_and(|i| list.first() == Some(i));
     (list, manual)
@@ -494,6 +536,7 @@ pub fn rows(song: Option<&Song>) -> Vec<Row> {
     let key = song.map(Song::unique_key).unwrap_or_default();
     c.order
         .iter()
+        .filter(|&&i| i != CROSS || song.is_none_or(split))
         .map(|&i| Row {
             id: i,
             name: NAMES[i],
@@ -684,6 +727,12 @@ pub fn probe(i: usize) -> Result<(), String> {
             7 => &["https://ccmixter.org/api/query?f=json&lic=pd&limit=1"],
             8 => &["https://data.labs.loc.gov/jukebox/manifest.json"],
             9 => &["https://carf-coder.github.io/keynata-commons/release/index.json"],
+            CROSS => &[
+                "https://antiserver.kuwo.cn/anti.s?type=convert_url&response=url",
+                "https://music-api.gdstudio.xyz/api.php",
+            ],
+            11 => &["https://api.audius.co/v1/tracks/trending?limit=1&app_name=RustMusic"],
+            12 => &["https://api-v2.hearthis.at/"],
             _ => return Err(BAD.into()),
         };
         let mut ok = false;
@@ -1044,20 +1093,35 @@ pub(super) mod tests {
         );
         config.edit(0, "warm_on").unwrap();
         assert!(!config.skip_warm);
-        assert_eq!(config.plan("a", [true; COUNT]), [0, 2, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            config.plan("a", [true; COUNT]),
+            [0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
         config.edit(2, "up").unwrap();
         config.edit(2, "up").unwrap();
         config.remember("a", 5);
         config.choose("a", Some(4)).unwrap();
         let mut c: Config = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(c.valid());
-        assert_eq!(c.plan("a", [true; COUNT]), [4, 5, 2, 0, 6, 7, 8, 9]);
-        assert_eq!(c.plan("b", [true; COUNT]), [2, 0, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            c.plan("a", [true; COUNT]),
+            [4, 5, 2, 0, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(
+            c.plan("b", [true; COUNT]),
+            [2, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
         c.edit(4, "disable").unwrap();
-        assert_eq!(c.plan("a", [true; COUNT]), [5, 2, 0, 6, 7, 8, 9]);
+        assert_eq!(
+            c.plan("a", [true; COUNT]),
+            [5, 2, 0, 6, 7, 8, 9, 10, 11, 12]
+        );
         assert!(c.choose("a", Some(1)).is_err());
         c.choose("a", None).unwrap();
-        assert_eq!(c.plan("a", [true; COUNT]), [2, 0, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            c.plan("a", [true; COUNT]),
+            [2, 0, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
         c.order[1] = c.order[0];
         assert!(!c.valid());
     }
@@ -1068,11 +1132,17 @@ pub(super) mod tests {
         let get = |v: &serde_json::Value| decode(&serde_json::to_vec(v).unwrap());
         let c = get(&v).unwrap();
         assert!(!c.skip_warm);
-        assert_eq!(c.plan("x", [true; COUNT]), [1, 0, 2, 3, 7, 8, 9]);
+        assert_eq!(
+            c.plan("x", [true; COUNT]),
+            [1, 0, 2, 3, 7, 8, 9, 10, 11, 12]
+        );
         assert_eq!(c.pins["song"], 3);
         assert_eq!(c.last("other"), Some(2));
         v["enabled"] = serde_json::json!([true, false, false, false, true, true, true]);
-        assert_eq!(get(&v).unwrap().plan("x", [true; COUNT]), [0, 4, 5, 6]);
+        assert_eq!(
+            get(&v).unwrap().plan("x", [true; COUNT]),
+            [0, 4, 5, 6, CROSS]
+        );
         v["pins"]["song"] = 7.into();
         assert!(get(&v).is_none());
     }
@@ -1090,7 +1160,10 @@ pub(super) mod tests {
                 None,
                 Some(3),
                 Some(4),
-                Some(5)
+                Some(5),
+                None,
+                Some(6),
+                Some(7)
             ]
         );
         let mut song = super::super::tests::song();
@@ -1108,10 +1181,21 @@ pub(super) mod tests {
         }
     }
     #[test]
+    fn migrate_v077_preserves_disabled_groups_order_and_pins() {
+        let old = serde_json::json!({"order":[4,5,0,1,2,3,6,7,8,9],"enabled":[false,false,false,false,true,true,false,false,false,false],"pins":{"track":4},"recent":[["song",5]]});
+        let restored = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(restored.plan("song", [true; COUNT]), [5, 4]);
+        assert_eq!(restored.plan("track", [true; COUNT]), [4, 5]);
+        assert!(restored.enabled[10..].iter().all(|v| !v));
+    }
+    #[test]
     fn migrate_six_sources() {
         let v = serde_json::json!({"order":[3,0,1,2,4,5],"enabled":[true,false,true,true,false,false],"pins":{"song":3},"recent":[["song",2]]});
         let c = decode(&serde_json::to_vec(&v).unwrap()).unwrap();
-        assert_eq!(c.plan("song", [true; COUNT]), [3, 2, 0, 6, 7, 8, 9]);
+        assert_eq!(
+            c.plan("song", [true; COUNT]),
+            [3, 2, 0, 6, 7, 8, 9, 10, 11, 12]
+        );
         assert_eq!(c.last("song"), Some(2));
     }
     #[test]

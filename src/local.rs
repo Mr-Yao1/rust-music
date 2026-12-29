@@ -332,6 +332,14 @@ mod tests {
             include_bytes!("../apple/core/src/sources.rs")
         );
         assert_eq!(
+            include_bytes!("artist_audio.rs"),
+            include_bytes!("../android/src/artist_audio.rs")
+        );
+        assert_eq!(
+            include_bytes!("artist_audio.rs"),
+            include_bytes!("../apple/core/src/artist_audio.rs")
+        );
+        assert_eq!(
             include_bytes!("public_audio.rs"),
             include_bytes!("../android/src/public_audio.rs")
         );

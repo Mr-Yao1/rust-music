@@ -18,8 +18,8 @@ mod storage;
 mod tray_hotkey;
 mod ui;
 mod update;
-mod win_platform;
 mod vault;
+mod win_platform;
 
 use eframe::egui::ViewportBuilder;
 

@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::{LazyLock, Mutex};
 
+const LEAD_SECS: f64 = 30.0;
 const TTL: Duration = Duration::from_secs(90);
 
 type Preferences = (Option<usize>, Option<usize>);
@@ -50,7 +51,7 @@ fn queued_copy(song: &Song, queue: &[Song]) -> bool {
 #[derive(Default)]
 pub struct Next {
     shuffle: Option<usize>,
-    attempt: Option<(Quality, u64, Instant, bool)>,
+    attempt: Option<(Quality, u64, Instant)>,
 }
 impl Next {
     pub fn shuffled(&mut self, i: usize, len: usize) -> usize {
@@ -68,21 +69,23 @@ impl Next {
         self.shuffle = Some(j);
         j
     }
-    fn due(&mut self, q: Quality, epoch: u64, pos: u64, total: u64, now: Instant) -> bool {
-        let left = total.saturating_sub(pos);
-        if pos < 2 || (total > 0 && left < 3) {
+    fn due(&mut self, q: Quality, epoch: u64, pos: f64, total: f64, now: Instant) -> bool {
+        // Test the whole window so a seek or delayed tick cannot skip the trigger.
+        let left = total - pos;
+        if !(pos >= 0.0 && left > 0.0 && left <= LEAD_SECS) {
             return false;
         }
-        let late = total > 0 && left <= 30;
-        if let Some((old, rev, start, refreshed)) = self.attempt {
+        if let Some((old, rev, start)) = self.attempt {
+            // After a pause or backwards seek refresh only if the address would
+            // expire before the next track starts.
             if old == q
                 && rev == epoch
-                && (!late || refreshed || now.duration_since(start) < Duration::from_secs(5))
+                && now.saturating_duration_since(start).as_secs_f64() + left < TTL.as_secs_f64()
             {
                 return false;
             }
         }
-        self.attempt = Some((q, epoch, now, late));
+        self.attempt = Some((q, epoch, now));
         true
     }
     pub fn tick(
@@ -91,13 +94,18 @@ impl Next {
         i: usize,
         shuffle: bool,
         q: Quality,
-        pos: u64,
-        total: u64,
+        pos: f64,
+        total: f64,
     ) {
         let len = queue.len();
         if len < 2 || i >= len {
             return;
         }
+        let total = if total.is_finite() && total > 0.0 {
+            total
+        } else {
+            queue[i].duration_secs as f64
+        };
         let epoch = REVISION.load(Ordering::Acquire);
         if !self.due(q, epoch, pos, total, Instant::now()) || !sources::warming() {
             return;
@@ -117,13 +125,7 @@ impl Next {
         {
             return;
         }
-        submit(
-            song.clone(),
-            q,
-            epoch,
-            total > 0 && total.saturating_sub(pos) <= 30,
-            queued_copy(song, queue),
-        );
+        submit(song.clone(), q, epoch, queued_copy(song, queue));
     }
 }
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -149,7 +151,6 @@ struct Job {
     song: Song,
     q: Quality,
     ticket: u64,
-    late: bool,
     local_copy: bool,
 }
 #[derive(Default)]
@@ -182,17 +183,16 @@ pub fn cancel() {
 pub(super) fn foreground() {
     SLOT.lock().unwrap().invalidate(false)
 }
-fn submit(song: Song, q: Quality, epoch: u64, late: bool, local_copy: bool) {
+fn submit(song: Song, q: Quality, epoch: u64, local_copy: bool) {
     let mut slot = SLOT.lock().unwrap();
     if epoch != REVISION.load(Ordering::Acquire) {
         return;
     }
-    slot.invalidate(!late);
+    slot.invalidate(true);
     slot.pending = Some(Job {
         song,
         q,
         ticket: slot.ticket,
-        late,
         local_copy,
     });
     if slot.running {
@@ -245,39 +245,18 @@ fn prepare(job: &Job, active: &dyn Fn() -> bool) -> Option<Entry> {
     if mode == Preparation::AddressOnly && alternative_cache(song, q, &dir, &records).is_some() {
         return None;
     }
-    let cached = if job.late {
-        let slot = SLOT.lock().ok()?;
-        slot.ready
-            .as_ref()
-            .filter(|e| {
-                e.matches(song, q, Instant::now(), preferences)
-                    && e.at.elapsed() < Duration::from_secs(55)
-            })
-            .map(|e| (e.audio.clone(), e.at, e.source.clone()))
-    } else {
-        None
-    };
-    if !active() {
+    let source = verified.map(|v| v.source).unwrap_or_else(|| song.clone());
+    if !active()
+        || !valid_choice(song, &source)
+        || !super::Lane::for_source(song, 0).permits(source.platform, Route::Primary, false)
+    {
         return None;
     }
-    let (audio, at, source) = if let Some(hit) = cached {
-        hit
-    } else {
-        let source = if let Some(v) = verified {
-            v.source
-        } else {
-            song.clone()
-        };
-        if !active() || !valid_choice(song, &source) {
-            return None;
-        }
-        let mut pass = super::super::GatewayPass::new(active);
-        pass.speculative = true;
-        let audio = resolve(&API, &source, q, Route::Primary, &mut pass).ok()?;
-        (audio, Instant::now(), source)
-    };
+    let mut pass = super::super::GatewayPass::new(active);
+    pass.speculative = true;
+    let audio = resolve(&API, &source, q, Route::Primary, &mut pass).ok()?;
+    let at = Instant::now();
     let head = if mode == Preparation::First
-        && job.late
         && active()
         && sources::options().1
         && !stream::transferring()
@@ -433,16 +412,43 @@ mod tests {
         assert!(!queued_copy(&song, &[local]));
     }
     #[test]
-    fn warm_only_twice_and_only_while_progressing() {
+    fn prepare_once_with_thirty_seconds_remaining() {
         let mut p = Next::default();
+        let start = Instant::now();
+        let q = Quality::Q320k;
+        let mut due = |pos: f64| p.due(q, 1, pos, 210.75, start + Duration::from_secs_f64(pos));
+        for pos in [0.0, 2.0, 90.0, 179.75, 180.749] {
+            assert!(!due(pos));
+        }
+        assert!(due(180.75));
+        for pos in [180.751, 181.75, 209.5, 210.75] {
+            assert!(!due(pos));
+        }
+    }
+    #[test]
+    fn short_tracks_and_seeks_into_the_window_do_not_miss_preparation() {
         let now = Instant::now();
         let q = Quality::Q320k;
-        assert!(!p.due(q, 1, 1, 210, now));
-        assert!(p.due(q, 1, 2, 210, now));
-        assert!(!p.due(q, 1, 90, 210, now + Duration::from_secs(88)));
-        assert!(p.due(q, 1, 180, 210, now + Duration::from_secs(178)));
-        assert!(!p.due(q, 1, 200, 210, now + Duration::from_secs(300)));
-        assert!(p.due(q, 2, 201, 210, now + Duration::from_secs(301)));
+        for (pos, total) in [(0.0, 0.0), (20.0, 20.0), (21.0, 20.0), (-1.0, 20.0)] {
+            assert!(!Next::default().due(q, 1, pos, total, now));
+        }
+        for (pos, total) in [(0.0, 30.0), (0.0, 12.0), (187.0, 210.0), (209.5, 210.0)] {
+            assert!(Next::default().due(q, 1, pos, total, now));
+        }
+    }
+    #[test]
+    fn reuse_survives_a_seek_but_refreshes_after_a_long_pause_or_settings_change() {
+        let mut p = Next::default();
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        let q = Quality::Q320k;
+        assert!(p.due(q, 1, 180.0, 210.0, now));
+        assert!(!p.due(q, 1, 120.0, 210.0, at(1)));
+        assert!(!p.due(q, 1, 181.0, 210.0, at(60)));
+        assert!(p.due(q, 1, 181.0, 210.0, at(62)));
+        assert!(!p.due(q, 1, 182.0, 210.0, at(63)));
+        assert!(p.due(q, 2, 182.0, 210.0, at(63)));
+        assert!(p.due(Quality::Q128k, 2, 183.0, 210.0, at(64)));
     }
     #[test]
     fn foreground_consumes_once_and_validates_before_committing() {

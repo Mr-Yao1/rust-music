@@ -14,20 +14,21 @@ use std::{
 use symphonia::core::{errors::Error, io::MediaSourceStream, probe::Hint};
 
 fn normalized(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
+    s.chars()
         .map(|c| match c {
-            '（' => '(',
-            '）' => ')',
-            '，' => ',',
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '‘' | '’' => '\'',
+            '“' | '”' => '"',
+            '‐' | '‑' | '–' | '—' => '-',
             _ => c,
         })
+        .flat_map(char::to_lowercase)
+        .filter(|c| !c.is_whitespace())
         .collect()
 }
 fn singers(s: &str) -> Vec<String> {
     let mut names: Vec<_> = s
-        .split([',', '，', '&', '、', ';', '；', '/'])
+        .split([',', '，', '&', '、', ';', '；', '/', '／', '＆'])
         .map(normalized)
         .filter(|n| !n.is_empty())
         .collect();
@@ -191,8 +192,41 @@ fn valid_choice(target: &Song, s: &Song) -> bool {
     }
     score(target, s).is_some()
 }
+// The independent lane shares the scheduler's transfer lock and deadline, but
+// cannot issue a request to either Xinghai gateway (even for a previous winner).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Full,
+    Aggregate,
+    Independent,
+}
+impl Lane {
+    fn for_source(song: &Song, id: usize) -> Self {
+        if id == sources::CROSS {
+            Self::Independent
+        } else if sources::split(song) {
+            Self::Aggregate
+        } else {
+            Self::Full
+        }
+    }
+    fn permits(self, platform: Platform, route: Route, download: bool) -> bool {
+        let gd = platform == Platform::Netease && route == Route::Primary;
+        let direct = platform == Platform::Kuwo && route == Route::Secondary;
+        if download && gd {
+            return false;
+        }
+        match self {
+            Self::Full => true,
+            Self::Independent => gd || direct,
+            Self::Aggregate => !gd && !direct,
+        }
+    }
+}
 fn routes<T>(
     song: &Song,
+    lane: Lane,
+    download: bool,
     preferred: Option<&Verified>,
     active: &dyn Fn() -> bool,
     mut attempt: impl FnMut(&Song, Route) -> Result<Option<T>, String>,
@@ -202,7 +236,7 @@ fn routes<T>(
     }
     let mut tried = Vec::new();
     let mut run = |s: &Song, r: Route| {
-        if tried.contains(&(s.unique_key(), r)) {
+        if !lane.permits(s.platform, r, download) || tried.contains(&(s.unique_key(), r)) {
             return Ok(None);
         }
         tried.push((s.unique_key(), r));
@@ -242,6 +276,23 @@ fn routes<T>(
     if !active() {
         return Err("已切换歌曲".into());
     }
+    if lane == Lane::Independent {
+        sources::note(sources::NAMES[sources::CROSS], "独立查找同一录音");
+        let target = song.clone();
+        let mut order = [Platform::Netease, Platform::Kuwo];
+        order.sort_by_key(|&p| crate::search::cached_candidate(song, p, score).is_none());
+        return cross_lookup(
+            order,
+            active,
+            move |p| {
+                if download && p == Platform::Netease {
+                    return None;
+                }
+                candidate(&target, p)
+            },
+            use_candidate,
+        );
+    }
     sources::note("星海在线解析", "原平台未取得可用录音，自动匹配其他来源");
     let order = catalog_order(song);
     let unavailable = aggregate_paused();
@@ -250,6 +301,9 @@ fn routes<T>(
         order,
         active,
         move |dest| {
+            if lane == Lane::Aggregate && unavailable {
+                return None;
+            }
             if unavailable && !matches!(dest, Platform::Kuwo | Platform::Netease) {
                 return None;
             }
@@ -472,6 +526,7 @@ static PLAY_MEDIA: std::sync::LazyLock<Client> =
 static DOWNLOAD_MEDIA: std::sync::LazyLock<Client> =
     std::sync::LazyLock::new(|| online_client(180, true));
 fn obtain(
+    id: usize,
     song: &Song,
     q: Quality,
     preferred: Option<&Verified>,
@@ -482,13 +537,20 @@ fn obtain(
     } else {
         &PLAY_MEDIA
     };
-    obtain_with(song, q, preferred, work, media, |s, q, r, pass| {
-        resolve(&API, s, q, r, pass)
-    })
+    obtain_with(
+        song,
+        q,
+        Lane::for_source(song, id),
+        preferred,
+        work,
+        media,
+        |s, q, r, pass| resolve(&API, s, q, r, pass),
+    )
 }
 fn obtain_with(
     song: &Song,
     q: Quality,
+    lane: Lane,
     preferred: Option<&Verified>,
     work: Option<&sources::Work>,
     media: &Client,
@@ -499,7 +561,7 @@ fn obtain_with(
     let mut mismatch = None;
     let active = || work.is_none_or(sources::Work::active);
     let mut pass = super::GatewayPass::new(&active);
-    if let Some(w) = work.filter(|w| w.generation != 0) {
+    if let Some(w) = work.filter(|w| w.generation != 0 && lane != Lane::Independent) {
         if let Some(hit) = prewarm::consume(song, q, w, media)? {
             return Ok(hit);
         }
@@ -507,7 +569,8 @@ fn obtain_with(
     let start = Instant::now();
     let mut error = None;
     let mut issue = Issue::Missing;
-    let result = routes(song, preferred, &active, |s, r| {
+    let download = work.is_some_and(|w| w.generation == 0);
+    let result = routes(song, lane, download, preferred, &active, |s, r| {
         if work.is_some_and(|w| !w.active()) {
             return Err("已切换歌曲".into());
         }
@@ -516,7 +579,7 @@ fn obtain_with(
         }
         let label = match (s.platform, r) {
             (Platform::Kuwo, Route::Secondary) => "备用通道 B",
-            (Platform::Netease, Route::Primary) => "星海 · GD",
+            (Platform::Netease, Route::Primary) => "GD音乐台(music.gdstudio.xyz)",
             _ => "星海 · 聚合",
         };
         let began = Instant::now();
@@ -539,8 +602,16 @@ fn obtain_with(
                 return Ok(None);
             }
             Ok(v) => v,
-            Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => {
+            Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage))
+                if lane != Lane::Independent =>
+            {
                 neutral = matches!(e, Issue::Restricted | Issue::Storage);
+                return Err(e.message());
+            }
+            Err(e) if lane == Lane::Aggregate && e.transient() => {
+                // try_hosts has already evaluated the permitted gateways. Do
+                // not wait for other catalogues tied to this failing backend.
+                sources::note(label, &e.message());
                 return Err(e.message());
             }
             Err(e) => {
@@ -576,6 +647,11 @@ fn obtain_with(
             receive(media, &a, song.duration_secs, work)
         }) {
             Ok(b) => b,
+            Err(Failure::Denied) if lane == Lane::Independent => {
+                sources::note(label, "该线路拒绝访问，停止本线路请求");
+                issue = Issue::Restricted;
+                return Ok(None);
+            }
             Err(Failure::Denied) => {
                 neutral = true;
                 return Err("播放权限受限或请求过于频繁".into());
@@ -675,7 +751,12 @@ fn obtain_with(
         } else if error.is_none() && issue == Issue::Missing {
             Problem::missing()
         } else {
-            Problem::failed(error.unwrap_or_else(|| issue.message()))
+            let message = error.unwrap_or_else(|| issue.message());
+            if matches!(issue, Issue::Restricted | Issue::Storage) {
+                Problem(Outcome::Neutral, message)
+            } else {
+                Problem::failed(message)
+            }
         }
     })
 }
@@ -684,7 +765,10 @@ fn checked_download(song: &Song, q: Quality) -> Option<Vec<u8>> {
     let key = stem(song, q);
     let record = dir.with_file_name("verified").join(format!("{key}.json"));
     let v = lookup(&record, song, q)?;
-    if !v.downloadable || (q == Quality::Flac && v.ext != "flac") {
+    if !v.downloadable
+        || !Lane::Full.permits(v.source.platform, v.route, true)
+        || (q == Quality::Flac && v.ext != "flac")
+    {
         return None;
     }
     let p = dir.join(format!("{key}.{}", v.ext));
@@ -710,17 +794,19 @@ pub(crate) fn online_download(
     }
     let (mut plan, manual) = sources::plan(song);
     // No private libraries in the public download scheduler.
-    plan.retain(|i| *i == 0 || sources::public_index(*i).is_some());
+    plan.retain(|&i| {
+        i == 0 || (i == sources::CROSS && q != Quality::Flac) || sources::public_index(i).is_some()
+    });
     let song = song.clone();
     sources::download(&plan, manual, q == Quality::Flac, progress, move |i, w| {
-        if i == 0 {
+        if i == 0 || i == sources::CROSS {
             if let Some(bytes) = checked_download(&song, q) {
                 let mut lock = w.acquire().ok_or_else(sources::Problem::cancelled)?;
                 *lock = true;
                 sources::note("下载", "使用本机同音质已校验的副本");
                 return Ok(bytes);
             }
-            obtain(&song, q, None, Some(w)).map(|(data, _, _)| data)
+            obtain(i, &song, q, None, Some(w)).map(|(data, _, _)| data)
         } else {
             public_audio::audio(
                 sources::public_index(i).ok_or_else(sources::Problem::missing)?,
@@ -865,8 +951,8 @@ pub fn fetch_with_library(
     }
     let track = song.clone();
     let result = sources::race(&plan, generation, manual, move |id, work| {
-        if id == 0 {
-            let (bytes, verified, via) = obtain(&track, q, preferred.as_ref(), Some(work))?;
+        if id == 0 || id == sources::CROSS {
+            let (bytes, verified, via) = obtain(id, &track, q, preferred.as_ref(), Some(work))?;
             let ext = verified.ext.clone();
             Ok((bytes, ext, Some(verified), via))
         } else {
@@ -904,7 +990,7 @@ pub fn fetch_with_library(
             return Err(reason);
         }
     };
-    let target = if id == 0 {
+    let target = if verified.is_some() {
         dir.join(format!("{key}.{ext}"))
     } else {
         dir.join(format!("{}~source{id}.{ext}", song.cache_stem()))
@@ -1113,7 +1199,7 @@ mod tests {
         let loaded = lookup(&path, &s, q).unwrap();
         assert!(lookup(&path, &s, Quality::Q128k).is_none());
         let mut calls = vec![];
-        let result = routes(&s, Some(&loaded), &|| true, |_, r| {
+        let result = routes(&s, Lane::Full, false, Some(&loaded), &|| true, |_, r| {
             calls.push(r);
             Ok((r == Route::Primary).then_some(true))
         })

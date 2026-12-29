@@ -161,7 +161,7 @@ pub(super) fn parse(reply: &Value, gd: bool) -> Resolution {
             Issue::Invalid
         });
     }
-    let mut downloadable = true;
+    let mut downloadable = !gd;
     for row in [reply, &reply["data"]] {
         if ["canPlay", "playable", "can_play"]
             .iter()
@@ -218,7 +218,7 @@ pub(super) fn parse(reply: &Value, gd: bool) -> Resolution {
         return Err(Issue::Restricted);
     }
     let via = if gd {
-        "星海 · GD"
+        "GD音乐台(music.gdstudio.xyz)"
     } else {
         "星海 · 聚合"
     };

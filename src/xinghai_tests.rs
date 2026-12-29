@@ -111,7 +111,8 @@ pub(crate) fn verify_five_transfers(verify: impl Fn(&Song, bool, &[u8])) {
         for download in [false, true] {
             let s = sample(p);
             let mut answers = vec![];
-            if p != Platform::Netease {
+            let gd = p == Platform::Netease && !download;
+            if !gd {
                 answers.push((200, br#"{"ip":"192.0.2.18"}"#.to_vec()));
             }
             answers.push((200,serde_json::to_vec(&json!({"code":200,"url":"https://fixture.invalid/test.wav","downloadable":true})).unwrap()));
@@ -121,13 +122,21 @@ pub(crate) fn verify_five_transfers(verify: impl Fn(&Song, bool, &[u8])) {
             let (data, v, _) = obtain_with(
                 &s,
                 Quality::Q320k,
+                Lane::Full,
                 None,
                 work.as_ref(),
                 &client,
                 |song, q, r, _| {
                     assert_eq!(song, &s);
-                    assert_eq!(r, Route::Primary);
-                    let mut audio = if p == Platform::Netease {
+                    assert_eq!(
+                        r,
+                        if download && p == Platform::Netease {
+                            Route::Secondary
+                        } else {
+                            Route::Primary
+                        }
+                    );
+                    let mut audio = if gd {
                         xinghai::gd_request(&client, &format!("{base}/api.php"), song, q).unwrap()
                     } else {
                         let url = format!("{base}/lx/api/");
@@ -152,7 +161,7 @@ pub(crate) fn verify_five_transfers(verify: impl Fn(&Song, bool, &[u8])) {
             .unwrap();
             assert_eq!(data, signal);
             verify(&s, download, &data);
-            assert!(v.downloadable && v.ext == "wav" && valid_choice(&s, &v.source));
+            assert!(v.downloadable != gd && v.ext == "wav" && valid_choice(&s, &v.source));
             assert_eq!(v.source.id, s.id);
             let requests = job.join().unwrap();
             let req = &requests[requests.len() - 2];
@@ -163,7 +172,7 @@ pub(crate) fn verify_five_transfers(verify: impl Fn(&Song, bool, &[u8])) {
                 .unwrap()
                 .to_ascii_lowercase()
                 .contains("x-token"));
-            if p == Platform::Netease {
+            if gd {
                 assert_eq!(args["types"], "url");
                 assert_eq!(args["br"], "320");
                 assert_eq!(args["id"], s.id);
@@ -182,8 +191,10 @@ pub(crate) fn verify_five_transfers(verify: impl Fn(&Song, bool, &[u8])) {
                         .contains(&("hash", "B".repeat(32))));
                 } else {
                     assert_eq!(args["songmid"], s.id);
-                    assert_eq!(args["interval"], "00:06");
-                    assert_eq!(args["singer"], s.artist);
+                    if p != Platform::Netease {
+                        assert_eq!(args["interval"], "00:06");
+                        assert_eq!(args["singer"], s.artist);
+                    }
                 }
             }
         }
@@ -222,6 +233,7 @@ fn failed_direct_request_and_bad_audio_switch_to_other_recording_source() {
             let hit = obtain_with(
                 &target,
                 Quality::Q320k,
+                Lane::Full,
                 Some(&v),
                 work.as_ref(),
                 &c,
@@ -248,7 +260,14 @@ fn failed_direct_request_and_bad_audio_switch_to_other_recording_source() {
                 attempts,
                 [
                     (Platform::QQ, Route::Primary),
-                    (Platform::Netease, Route::Primary)
+                    (
+                        Platform::Netease,
+                        if download {
+                            Route::Secondary
+                        } else {
+                            Route::Primary
+                        }
+                    )
                 ]
             );
             assert!(t
@@ -315,6 +334,7 @@ fn rejection_and_cancellation_never_retry_the_same_service() {
         let result = obtain_with(
             &song,
             Quality::Q320k,
+            Lane::Full,
             None,
             None,
             &client(),
@@ -326,7 +346,9 @@ fn rejection_and_cancellation_never_retry_the_same_service() {
         assert!(result.is_err());
         assert_eq!(calls, 1);
     }
-    let r = routes::<()>(&song, None, &|| false, |_, _| panic!("cancelled"));
+    let r = routes::<()>(&song, Lane::Full, false, None, &|| false, |_, _| {
+        panic!("cancelled")
+    });
     assert!(r.is_err());
 }
 
@@ -352,6 +374,7 @@ fn no_saved_winner_matches_same_recording_after_primary_failure() {
         let (audio, v, _) = obtain_with(
             &first,
             Quality::Q128k,
+            Lane::Full,
             None,
             Some(&work),
             &client(),
@@ -385,8 +408,9 @@ fn flac_download_rejects_pcm_and_advances_to_next_route() {
     work.flac_only = true;
     let mut tried = vec![];
     let result = obtain_with(
-        &sample(Platform::Netease),
+        &sample(Platform::Kuwo),
         Quality::Flac,
+        Lane::Full,
         None,
         Some(&work),
         &client(),
@@ -494,4 +518,149 @@ fn live_qq_signal() {
         return;
     }
     panic!("No matching signal in S2 metadata");
+}
+
+#[test]
+fn three_catalogues_can_use_a_separate_backend_for_the_same_recording() {
+    for platform in [Platform::QQ, Platform::Kugou, Platform::Migu] {
+        for download in [false, true] {
+            let mut s = sample(platform);
+            s.title = format!("同一录音－Ａ{platform:?}{download}");
+            let mut backup = sample(if download {
+                Platform::Kuwo
+            } else {
+                Platform::Netease
+            });
+            backup.title = s.title.replace("－Ａ", "-A");
+            let mut wrong = backup.clone();
+            wrong.title.push_str(" (Live)");
+            assert!(!valid_choice(&s, &wrong));
+            assert!(valid_choice(&s, &backup));
+            let v = Verified {
+                source: backup.clone(),
+                route: if download {
+                    Route::Secondary
+                } else {
+                    Route::Primary
+                },
+                quality: Quality::Q128k,
+                downloadable: download,
+                ext: "wav".into(),
+                digest: vec![],
+            };
+            let (base, job) = fixture(vec![(200, tests::wav(6))]);
+            let w = download.then(sources::Work::download);
+            let result = obtain_with(
+                &s,
+                Quality::Q128k,
+                Lane::for_source(&s, sources::CROSS),
+                Some(&v),
+                w.as_ref(),
+                &client(),
+                |song, _, r, _| {
+                    assert_eq!(song, &backup);
+                    assert_eq!(r, v.route);
+                    assert!(!Lane::for_source(&s, 0).permits(song.platform, r, download));
+                    Ok(ResolvedAudio {
+                        url: format!("{base}/test.wav"),
+                        format: "wav".into(),
+                        via: "test".into(),
+                        downloadable: download,
+                    })
+                },
+            )
+            .map_err(|e| e.1)
+            .unwrap();
+            assert_eq!(result.0, tests::wav(6));
+            assert_eq!(job.join().unwrap().len(), 1);
+        }
+    }
+    for lane in [Lane::Full, Lane::Independent, Lane::Aggregate] {
+        assert!(!lane.permits(Platform::Netease, Route::Primary, true));
+    }
+}
+#[test]
+#[ignore = "live search metadata only, no audio or resolver requests"]
+fn live_cross_metadata() {
+    for q in ["茉莉花", "晴天 周杰伦", "钢琴"] {
+        let rows = crate::search::search_all(q, crate::model::SearchFilter::All, 15);
+        let mut summary = Vec::new();
+        for p in [Platform::QQ, Platform::Kugou, Platform::Migu] {
+            let mut count = 0;
+            let mut any = 0;
+            let mut first = false;
+            for s in rows.iter().filter(|s| s.platform == p) {
+                let matched = rows.iter().any(|b| {
+                    matches!(b.platform, Platform::Kuwo | Platform::Netease) && valid_choice(s, b)
+                });
+                if count == 0 {
+                    first = matched;
+                }
+                count += 1;
+                any += usize::from(matched);
+            }
+            summary.push((p, count, any, first));
+        }
+        println!("match-only {q} {summary:?}");
+        assert!(!rows.is_empty());
+    }
+}
+
+#[test]
+fn shared_gateway_failure_automatically_selects_an_independent_download() {
+    for (p, issue) in [
+        (Platform::QQ, Issue::Http(429)),
+        (Platform::Kugou, Issue::Http(502)),
+        (Platform::Migu, Issue::ConnectTimeout),
+    ] {
+        let s = sample(p);
+        let backup = Verified {
+            source: sample(Platform::Kuwo),
+            route: Route::Secondary,
+            quality: Quality::Q128k,
+            downloadable: true,
+            ext: "wav".into(),
+            digest: vec![],
+        };
+        let (base, job) = fixture(vec![(200, tests::wav(6))]);
+        let c = client();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let result = sources::download(
+            &[0, sources::CROSS],
+            false,
+            false,
+            |_| {},
+            move |id, w| {
+                obtain_with(
+                    &s,
+                    Quality::Q128k,
+                    Lane::for_source(&s, id),
+                    Some(&backup),
+                    Some(w),
+                    &c,
+                    |song, _, r, _| {
+                        record.lock().unwrap().push((song.platform, r));
+                        if id == 0 {
+                            return Err(issue);
+                        }
+                        Ok(ResolvedAudio {
+                            url: format!("{base}/test.wav"),
+                            format: "wav".into(),
+                            via: "test".into(),
+                            downloadable: true,
+                        })
+                    },
+                )
+                .map(|v| v.0)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(p, Route::Primary), (Platform::Kuwo, Route::Secondary)]
+        );
+        assert_eq!(result, tests::wav(6));
+        assert_eq!(job.join().unwrap().len(), 1);
+    }
 }

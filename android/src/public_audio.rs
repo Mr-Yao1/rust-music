@@ -1,4 +1,4 @@
-//! Public-domain audio fallback. No account, scripts, application secrets or resolver headers.
+//! Public-domain and artist-authorized audio fallback. No account, scripts, application secrets or resolver headers.
 use super::public_mesh::{self, Origin};
 use super::sources::{Problem, Work};
 use super::{score, storage, Client, Duration, Instant, PathBuf, Song, MAX};
@@ -13,6 +13,8 @@ use std::{
     },
 };
 
+#[path = "artist_audio.rs"]
+mod artist_audio;
 #[path = "ccmixter.rs"]
 mod ccmixter;
 #[path = "jukebox.rs"]
@@ -55,10 +57,11 @@ pub(super) fn search_open(query: &str, limit: usize, mix: bool, loc: bool, key: 
 }
 
 fn isolated(url: &Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("data.labs.loc.gov" | "ccmixter.org" | "carf-coder.github.io")
-    )
+    artist_audio::media(url)
+        || matches!(
+            url.host_str(),
+            Some("data.labs.loc.gov" | "ccmixter.org" | "carf-coder.github.io")
+        )
 }
 
 // This is the only place where an HTTPS catalogue result can become a public
@@ -192,7 +195,8 @@ fn trusted(url: &Url) -> bool {
                 | "api.openverse.org"
                 | "cdn.freesound.org"
                 | "freesound.org"
-        ) || host.ends_with(".archive.org")
+        ) || artist_audio::media(url)
+            || host.ends_with(".archive.org")
             || (host == "carf-coder.github.io"
                 && url.path().starts_with("/keynata-commons/release/tracks/"))
             || (host == "ccmixter.org" && url.path().starts_with("/content/"))
@@ -212,8 +216,10 @@ fn client() -> Option<Client> {
             .redirect(Policy::custom(|a| {
                 if a.previous().len() < 4
                     && trusted(a.url())
-                    && !isolated(a.url())
-                    && !a.previous().iter().any(isolated)
+                    && ((!isolated(a.url()) && !a.previous().iter().any(isolated))
+                        || a.previous()
+                            .first()
+                            .is_some_and(|first| artist_audio::redirect(first, a.url())))
                 {
                     a.follow()
                 } else {
@@ -691,7 +697,7 @@ fn fetch(
 }
 
 pub(super) fn audio(i: usize, s: &Song, w: &Work) -> Result<(Vec<u8>, &'static str), Problem> {
-    if i >= 6
+    if i >= 8
         || s.platform == super::Platform::Local
         || (s.duration_secs == 0 && i != 4)
         || (s.platform == super::Platform::Open
@@ -711,14 +717,15 @@ pub(super) fn audio(i: usize, s: &Song, w: &Work) -> Result<(Vec<u8>, &'static s
         ));
     }
     let c = client().ok_or_else(|| Problem::failed("网络初始化失败"))?;
-    let search = [
+    let searches = [
         archive,
         commons,
         openverse,
         ccmixter::lookup,
         jukebox::lookup,
         keynata::lookup,
-    ][i];
+    ];
+    let download = w.generation == 0;
     let key = key(i, s, w.flac_only);
     let cache_miss = s.platform != super::Platform::Open && i <= 3;
     if cache_miss
@@ -737,7 +744,19 @@ pub(super) fn audio(i: usize, s: &Song, w: &Work) -> Result<(Vec<u8>, &'static s
         let at = Instant::now();
         let item = match cached.take() {
             Some(item) => item,
-            None => search(
+            // Artist URLs and their permissions are short lived. Resolve each
+            // operation afresh, never put them in RECENT or a peer request.
+            None if i >= 6 => artist_audio::lookup(
+                &c,
+                i - 6,
+                s,
+                at + Duration::from_secs(5),
+                download,
+                w.flac_only,
+            )
+            .map_err(|_| Problem::failed("目录请求失败"))?
+            .ok_or_else(Problem::missing)?,
+            None => searches[i](
                 &c,
                 s,
                 at + Duration::from_secs(if i == 3 && s.platform != super::Platform::Open {
@@ -774,7 +793,7 @@ pub(super) fn audio(i: usize, s: &Song, w: &Work) -> Result<(Vec<u8>, &'static s
                 ));
             }
             *permit = true;
-            if !hit {
+            if !hit && i < 6 {
                 if let Ok(mut cache) = RECENT.lock() {
                     cache.update(key, Some(item), at);
                 }

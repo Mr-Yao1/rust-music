@@ -10,14 +10,20 @@ Rust Music 是一款以 Rust 为核心的音乐播放器。可以搜索和播放
 
 | 系统 OS | 下载 Download | 版本与说明 |
 | :--- | :--- | :--- |
-| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Android-v0.7.7-x86_64.apk) | v0.7.7 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
-| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-v0.7.7-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-v0.7.7-windows-x64.zip) | v0.7.7 · 首次安装选 Setup，免安装选 Portable。 |
-| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Apple-Xcode.zip) | v0.7.7 · 构建 70700 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.7.7/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
-| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/Rust-Music-Apple-Xcode.zip) | v0.7.7 · 构建 70700 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.7.7/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
+| Android | [![APK ARMv8](https://img.shields.io/badge/APK-ARMv8-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-Android-v0.7.8-arm64-v8a.apk)<br>[![APK ARMv7](https://img.shields.io/badge/APK-ARMv7-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-Android-v0.7.8-armeabi-v7a.apk)<br>[![APK x64](https://img.shields.io/badge/APK-x64-278458?style=flat-square&logo=android&logoColor=51E997)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-Android-v0.7.8-x86_64.apk) | v0.7.8 · Android 8.0 及以上。大多数手机选 ARMv8，32 位 ARM 手机选 ARMv7，x86_64 模拟器选 x64。 |
+| Windows | [![Setup x64](https://img.shields.io/badge/Setup-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-v0.7.8-windows-x64-setup.exe)<br>[![Portable x64](https://img.shields.io/badge/Portable-x64-087DB8?style=flat-square)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-v0.7.8-windows-x64.zip) | v0.7.8 · 首次安装选 Setup，免安装选 Portable。 |
+| macOS | [![Xcode macOS](https://img.shields.io/badge/Xcode-macOS-343943?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-Apple-Xcode.zip) | v0.7.8 · 构建 70800 · macOS 13+ · [本机构建说明](https://github.com/Mr-Yao1/rust-music/blob/v0.7.8/apple/README.md#在-mac-上安装)，支持 Apple Silicon 和 Intel 构建目标。 |
+| iOS | [![Xcode iOS](https://img.shields.io/badge/Xcode-iOS-4357A7?style=flat-square&logo=apple&logoColor=white)](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/Rust-Music-Apple-Xcode.zip) | v0.7.8 · 构建 70800 · iOS 16+ · [iPhone 安装步骤](https://github.com/Mr-Yao1/rust-music/blob/v0.7.8/apple/README.md#在-iphone-上安装)，需在 Mac 上用 Xcode 签名。 |
 
-[查看 v0.7.7 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.7.7) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.7/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
+[查看 v0.7.8 更新说明](https://github.com/Mr-Yao1/rust-music/releases/tag/v0.7.8) · [文件校验值](https://github.com/Mr-Yao1/rust-music/releases/download/v0.7.8/SHA256SUMS.txt) · [Android 源码](android/) · [Apple 工程](apple/)
 
 macOS 和 iOS 共用 Xcode 工程。Rust 核心已交叉编译，应用仍需在 Mac 上用 Xcode 构建、签名和验证。当前版本未提供 DMG 或已签名的 IPA。
+
+## v0.7.8 更新内容
+
+- **提前 30 秒准备下一首**　启用「预热下一首」后，当前歌曲进入最后 30 秒时，播放器会查询下一首的播放地址。短歌和拖动进度也能触发。正常播放只查一次，长时间暂停后如地址可能过期会重新查询。
+- **Windows 同步歌词**　圆形封面随播放旋转，暂停时停在当前角度。点击封面可关闭旋转并回正，也可在「设置 → 外观」中切换。音量条加粗，始终显示百分比，点击扬声器可静音和恢复。
+- **四端搜索与音源切换**　优化 QQ、酷狗和咪咕的搜索与跨平台匹配。首选线路失败时自动切换，新增可独立开关的 Audius 和 hearthis.at 创作者曲库。仅使用允许相应播放或下载操作的录音，实际可用性取决于服务状态、授权和录音匹配结果。
 
 ## v0.7.7 更新内容
 
@@ -44,7 +50,7 @@ macOS 和 iOS 共用 Xcode 工程。Rust 核心已交叉编译，应用仍需在
 
 ### v0.5.11 已有功能
 
-- **预热下一首**　当前歌曲播放约 2 秒后，提前向默认音源查询下一首的播放地址。随机播放沿用预选曲目，单曲循环和本地文件跳过。默认开启，可在「音源管理」关闭。预热不下载音频，实际切歌仍需传输并校验文件。
+- **预热下一首**　当前歌曲剩余 30 秒时，提前向默认音源查询下一首的播放地址。随机播放沿用预选曲目，单曲循环和本地文件跳过。默认开启，可在「音源管理」关闭。预热不下载音频，实际切歌仍需传输并校验文件。
 - **管理音源**　四端均可调整音源顺序、启停音源、测试连接或为单曲指定音源。自动模式记住上次成功的来源，也可清除记录。
 - **自动切换**　首选音源响应慢时，可并行查询其他可用来源。星海解析单次请求限时 24 秒，按节点单独记录故障，减少短暂网络波动对后续播放的影响。
 - **扩展曲库**　支持公开的公有领域及 CC0 录音目录，也可连接 Navidrome、Jellyfin 或自定义 HTTPS 曲库。备用录音需通过匹配和音频校验。
@@ -58,6 +64,14 @@ macOS 和 iOS 共用 Xcode 工程。Rust 核心已交叉编译，应用仍需在
 - **错误提示**　区分解析连接失败、超时、部分 HTTP 错误、权限限制和没有匹配版本。已验证的缓存仍可在本机使用，其他设备需独立获取音频。第三方服务中断时，未缓存曲目仍可能暂时无法播放。
 
 ## 音源管理
+
+### 搜索、跨平台匹配与音源偏好
+
+- **搜索**　优先显示与查询中的曲名、歌手完全一致的条目。QQ、酷狗和咪咕共用最多 12 组搜索结果的内存缓存，按平台和关键词隔离。每组最多保留 3 分钟，退出即清除。空结果不写入缓存。
+- **独立匹配**　QQ、酷狗和咪咕共用星海聚合服务。新增的「跨平台匹配 · 酷我 / GD」会在其他目录查找同一录音，直接使用独立接口。默认智能排序下，首选线路失败就切换，仍在等待时约 850 毫秒后启动下一项。手动指定单曲首选时等待上限为 8 秒。一次最多并行查两个来源，音频校验通过后停止其余任务。
+- **创作者曲库**　[Audius](https://docs.audius.co/api/) 和 [hearthis.at](https://hearthis.at/api/) 可独立启停，无需用户搭服务器或填密钥。查询时向它们发送曲名，在本机核对表演者、版本和时长。只接受公开且允许对应操作的录音。限流或无匹配时继续下一项。两者的地址和录音不加入公共节点共享。
+- **下载限制**　[GD音乐台(music.gdstudio.xyz)](https://music-api.gdstudio.xyz/api.php) 仅用于个人学习时播放，下载跳过该线路及其旧缓存。新增曲库分别检查播放和下载权限。FLAC 下载不以 MP3 替代。曲目是否可用取决于各服务的授权、网络和收录情况。
+- **设置迁移**　沿用旧版音源顺序、开关和单曲选择。旧版停用默认在线解析时不自动启用跨平台线路。旧版停用全部公开来源时不自动启用新增创作者曲库。新版把音源偏好另存到 `sources-v2.json`，保留旧文件。需要停用所有相关请求时，同时关闭星海、跨平台匹配和各在线目录。
 
 Windows 打开「设置 → 常规 → 音源管理」，Android、macOS 和 iOS 打开「设置 → 音源管理」。
 
@@ -164,10 +178,10 @@ Windows 可以单选「源一」至「源五」。移动端使用综合入口。
 
 ### 预热下一首
 
-「音源管理」中的「预热下一首」默认开启。当前曲目播放约 2 秒后，播放器可向默认在线音源查询下一首的地址。如果排在前面的只是普通公开目录，默认线路仍能提前准备地址，不抢先传输音频。手动指定了其他音源、前面有已连接的个人曲库，或最近成功的来源排在前面时，仍优先尊重这些选择。关闭开关会停止后续预热并清空待用结果。
+「音源管理」中的「预热下一首」默认开启。当前曲目剩余 30 秒时，播放器可向默认在线音源查询下一首的地址。如果排在前面的只是普通公开目录，默认线路仍能提前准备地址，不抢先传输音频。手动指定了其他音源、前面有已连接的个人曲库，或最近成功的来源排在前面时，仍优先尊重这些选择。关闭开关会停止后续预热并清空待用结果。
 
 - 每次只准备下一首，随机模式会沿用提前选好的曲目。单曲循环、本地文件、同一首歌和已命中默认缓存的曲目会跳过。
-- 地址只在内存中保留 90 秒。长曲进入最后 30 秒时可再查询一次。切歌时如果预热尚未完成、地址失效或音质发生变化，按正常流程解析。权限限制和限流仍然生效。
+- 地址只在内存中保留 90 秒。不足 30 秒的短歌从开始播放时准备，拖到最后 30 秒内也会触发。播放时长未知时先参考歌曲信息，两者都缺失则等待时长可用。普通播放只预解析一次，长时间暂停或回拖导致地址可能提前过期时会刷新。切歌时如果预热尚未完成、地址失效或音质发生变化，按正常流程解析。权限限制和限流仍然生效。
 - **提前缓冲下一首** 默认为关，预热只会查询地址。开启后，播放到最后 30 秒时可向默认音源预取下一首的前 256 KiB。服务器须支持范围请求并返回强 ETag，实际播放时会再次验证分块和版本。不支持续传时按正常流程播放。打开提前缓冲会开启预热，关闭预热也会关闭缓冲。
 
 ### 网络波动与冷却
@@ -337,8 +351,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 
 ```powershell
 $dist = (Resolve-Path dist).Path
-.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.7.7
-makensis /INPUTCHARSET UTF8 /DVERSION=0.7.7 "/DDIST=$dist" packaging\windows.nsi
+.\tools\sign-update.ps1 -Exe "$dist\rust-music.exe" -Tag v0.7.8
+makensis /INPUTCHARSET UTF8 /DVERSION=0.7.8 "/DDIST=$dist" packaging\windows.nsi
 ```
 
 打包时需要 `dist/THIRD-PARTY-NOTICES.txt`。GitHub Release 须附同名的 `rust-music.exe`、`rust-music.exe.sig` 和对应源码，标签格式为 `v主版本.次版本.补丁`。正式签名私钥仅保存在发布者电脑的 `.signing` 目录，由 Windows 当前用户保护，请勿上传。

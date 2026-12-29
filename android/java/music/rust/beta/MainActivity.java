@@ -374,7 +374,7 @@ public class MainActivity extends Activity {
   playbackToggle(prefs,"stream","流式播放","校验开头与时长后先播放");
   playbackToggle(prefs,"smart","智能音源排序","参考近期速度和成功率");
   playbackToggle(prefs,"community","社区音源统计","与私人设备交换测速汇总");
-  playbackToggle(prefs,"warm","预热下一首","提前查询默认音源的播放地址");
+  playbackToggle(prefs,"warm","预热下一首","当前歌曲剩余 30 秒时，预解析下一首的播放地址");
   playbackToggle(prefs,"buffer","提前缓冲下一首","预取 256 KiB，消耗额外流量");
   TextView info=label("优先尝试单曲指定和上次成功的音源，速度接近时沿用列表顺序。公开目录按歌名或歌手查找公有领域及 CC0 录音。",12,dim,false);
   info.setSingleLine(false);put(body,info,-1,-2,0);gap(8);

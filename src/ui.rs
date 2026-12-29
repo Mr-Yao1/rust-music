@@ -45,8 +45,12 @@ const SEARCH_CATALOGS: [(Platform, SearchFilter); 6] = [
     (Platform::Open, SearchFilter::Open),
 ];
 
+#[path = "lyric_page.rs"]
+mod lyric_page;
 #[path = "peer_ui.rs"]
 mod peer_ui;
+#[path = "volume.rs"]
+mod volume;
 enum BgMsg {
     FileShare(Result<String, String>),
     SourceTest(usize, Result<(), String>),
@@ -184,6 +188,7 @@ pub struct MusicApp {
     upcoming: resolver::prewarm::Next,
     play_seq: u64,
 
+    disc: lyric_page::Disc,
     cover_tex: Option<TextureHandle>,
     cover_key: Option<String>,
     cover_path: Option<PathBuf>,
@@ -337,6 +342,7 @@ impl MusicApp {
             pending_stream: None,
             upcoming: Default::default(),
             play_seq: 0,
+            disc: Default::default(),
             cover_tex: None,
             cover_key: None,
             cover_path: None,
@@ -2215,141 +2221,6 @@ impl MusicApp {
             self.render_song_table(ui, &songs, false, pal, playing, ctx)
         });
     }
-    fn render_lyrics(&mut self, ui: &mut egui::Ui, snap: &crate::player::AudioSnapshot, pal: Pal) {
-        let lang = self.lang();
-        let Some(song) = self.current_song.clone() else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(100.0);
-                ui.label(
-                    RichText::new("♪")
-                        .size(48.0)
-                        .color(pal.accent.linear_multiply(0.45)),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(t(lang, "尚未播放歌曲", "Nothing playing yet"))
-                        .size(18.0)
-                        .color(pal.dim),
-                );
-            });
-            return;
-        };
-
-        ui.columns(2, |cols| {
-            cols[0].vertical_centered(|ui| {
-                ui.add_space(26.0);
-                let side = 246.0;
-                if let Some(tex) = &self.cover_tex {
-                    egui::Frame::new()
-                        .corner_radius(CornerRadius::same(22))
-                        .stroke(Stroke::new(1.0_f32, pal.line))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Image::new((tex.id(), Vec2::splat(side)))
-                                    .corner_radius(CornerRadius::same(22)),
-                            );
-                        });
-                } else {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(22), pal.accent_soft);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "♪",
-                        FontId::proportional(76.0),
-                        pal.accent,
-                    );
-                }
-                ui.add_space(20.0);
-                ui.label(
-                    RichText::new(&song.title)
-                        .size(21.0)
-                        .strong()
-                        .color(pal.text),
-                );
-                ui.add_space(4.0);
-                ui.label(RichText::new(&song.artist).size(14.5).color(pal.dim));
-                if !song.album.is_empty() {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(&song.album).size(12.5).color(pal.faint));
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 160.0).max(0.0) * 0.5);
-                    badge(ui, song.platform, lang);
-                    ui.label(RichText::new(&self.current_via).size(12.0).color(pal.dim));
-                });
-                ui.add_space(14.0);
-                let fl = self.saved.settings.show_floating_lyrics;
-                if pill_button(
-                    ui,
-                    pal,
-                    if fl {
-                        t(lang, "关闭桌面悬浮歌词", "Hide Floating Lyrics")
-                    } else {
-                        t(lang, "开启桌面悬浮歌词", "Show Floating Lyrics")
-                    },
-                    fl,
-                )
-                .clicked()
-                {
-                    self.saved.settings.show_floating_lyrics = !fl;
-                    self.persist();
-                }
-            });
-
-            let active_idx = self
-                .lyrics
-                .iter()
-                .rposition(|l| l.time_secs <= snap.position_secs + 0.25);
-
-            cols[1].vertical(|ui| {
-                if self.lyrics.is_empty() {
-                    ui.add_space(110.0);
-                    ui.label(
-                        RichText::new(t(lang, "暂无歌词", "No lyrics available"))
-                            .size(15.0)
-                            .color(pal.dim),
-                    );
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(26.0);
-                        for (i, line) in self.lyrics.iter().enumerate() {
-                            let is_active = active_idx == Some(i);
-                            let rt = if is_active {
-                                RichText::new(&line.text)
-                                    .size(19.0)
-                                    .strong()
-                                    .color(pal.accent)
-                            } else {
-                                RichText::new(&line.text).size(14.5).color(pal.dim)
-                            };
-                            let resp = ui.add(egui::Button::new(rt).frame(false)).on_hover_text(t(
-                                lang,
-                                "点击跳转到此处",
-                                "Click to seek",
-                            ));
-                            if resp.clicked() {
-                                self.audio.seek(line.time_secs);
-                            }
-                            if self.saved.settings.translate && !line.translation.is_empty() {
-                                ui.label(RichText::new(&line.translation).size(13.).color(pal.dim));
-                            }
-                            if is_active && snap.is_playing {
-                                resp.scroll_to_me(Some(Align::Center));
-                            }
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(90.0);
-                    });
-            });
-        });
-    }
-
     fn render_cache_view(
         &mut self,
         ui: &mut egui::Ui,
@@ -2767,8 +2638,8 @@ impl MusicApp {
             t(lang, "预热下一首", "Prepare next track"),
             t(
                 lang,
-                "提前查询默认音源的播放地址",
-                "Look up the next track on the default source",
+                "当前歌曲剩余 30 秒时，预解析下一首的播放地址",
+                "Resolve the next track with 30 seconds left",
             ),
             &mut warm,
         ) {
@@ -3521,6 +3392,13 @@ impl MusicApp {
             "",
             &mut a.marquee,
         );
+        toggle_row(
+            ui,
+            pal,
+            tr("播放时旋转封面", "Rotate cover during playback"),
+            tr("仅在同步歌词页生效", "Lyrics page only"),
+            &mut a.spin_cover,
+        );
         ui.add_space(6.);
         if pill_button(ui, pal, tr("恢复默认外观", "Reset appearance"), false).clicked() {
             *a = Default::default();
@@ -3818,8 +3696,8 @@ impl eframe::App for MusicApp {
                     i,
                     self.saved.settings.play_mode == PlayMode::Shuffle,
                     self.saved.settings.quality,
-                    snap.position_secs as u64,
-                    snap.duration_secs as u64,
+                    snap.position_secs,
+                    snap.duration_secs,
                 );
             }
         }
@@ -4290,8 +4168,8 @@ impl eframe::App for MusicApp {
                 // ── Bottom Floating Pill Dock (Smooth-inspired) ──
                 paint_island(ui, dock_rect, pal, 16);
                 let inner_dock = dock_rect.shrink2(Vec2::new(16.0, 9.0));
-                let left_w = 270.0_f32;
-                let right_w = 196.0_f32;
+                let left_w = (inner_dock.width() * 0.295).clamp(215., 270.);
+                let right_w = volume::width(inner_dock.width(), lang);
                 let center_x = inner_dock.min.x + left_w + 10.0;
                 let right_x = (inner_dock.max.x - right_w).max(center_x + 220.0);
                 let left_rect = Rect::from_min_max(
@@ -4533,18 +4411,14 @@ impl eframe::App for MusicApp {
                         .layout(Layout::right_to_left(Align::Center)),
                     |ui| {
                         let mut vol = self.saved.settings.volume;
-                        ui.spacing_mut().slider_width = 76.0;
-                        if ui
-                            .add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                            .changed()
-                        {
+                        let commit = volume::control(ui, pal, lang, &mut vol);
+                        if vol != self.saved.settings.volume {
                             self.saved.settings.volume = vol;
                             self.audio.set_volume(vol);
+                        }
+                        if commit {
                             self.persist();
                         }
-                        ui.label(
-                            RichText::new(if vol <= 0.01 { "🔇" } else { "🔊" }).color(pal.dim),
-                        );
                         if seg_pill(
                             ui,
                             pal,
@@ -4862,6 +4736,7 @@ fn source_label(lang: Lang, row: &resolver::sources::Row) -> &'static str {
     match row.id {
         0 => t(lang, "星海在线解析", "Xinghai"),
         6 => t(lang, "自定义 HTTPS 曲库", "Custom HTTPS library"),
+        10 => t(lang, row.name, "Cross-catalog · Kuwo / GD"),
         _ => row.name,
     }
 }

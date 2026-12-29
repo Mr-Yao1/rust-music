@@ -161,15 +161,119 @@ const DIRECTORIES: [Platform; 5] = [
     Platform::Kugou,
     Platform::Migu,
 ];
+fn exact_first(rows: &mut [Song], query: &str) {
+    fn key(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let q = key(query);
+    // Reorder only exact matches. Preserve the directory's ranking among
+    // variants and never strip version labels or substitute another artist.
+    rows.sort_by_cached_key(|s| {
+        let title = key(&s.title);
+        let artist = key(&s.artist);
+        !(title == q || format!("{title}{artist}") == q || format!("{artist}{title}") == q)
+    });
+}
+// Public search metadata only. A transient empty reply must not replace a
+// recent hit for the same directory and exact query. No stream URLs, gateway
+// tokens or playback/download permissions are stored here.
+#[derive(Default)]
+struct DirectoryCache(VecDeque<DirectoryHit>);
+struct DirectoryHit {
+    at: Instant,
+    platform: Platform,
+    query: String,
+    limit: usize,
+    rows: Vec<Song>,
+}
+impl DirectoryCache {
+    fn hit(
+        &mut self,
+        platform: Platform,
+        query: &str,
+        limit: usize,
+        now: Instant,
+    ) -> Option<Vec<Song>> {
+        self.0
+            .retain(|h| now.saturating_duration_since(h.at) < RECENT_TTL);
+        let h = self
+            .0
+            .iter()
+            .find(|h| h.platform == platform && h.query == query && h.limit >= limit)?;
+        Some(h.rows.iter().take(limit).cloned().collect())
+    }
+    fn remember(
+        &mut self,
+        platform: Platform,
+        query: &str,
+        limit: usize,
+        rows: &[Song],
+        now: Instant,
+    ) {
+        if rows.is_empty()
+            || limit > 50
+            || query.is_empty()
+            || query.len() > 256
+            || query.contains("://")
+            || rows.len() > limit
+            || rows
+                .iter()
+                .any(|s| s.platform != platform || metadata(s).is_none())
+        {
+            return;
+        }
+        self.0
+            .retain(|h| h.platform != platform || h.query != query);
+        self.0.push_front(DirectoryHit {
+            at: now,
+            platform,
+            query: query.into(),
+            limit,
+            rows: rows
+                .iter()
+                .cloned()
+                .map(|mut s| {
+                    if s.cover_url.as_ref().is_some_and(|u| {
+                        u.len() > 1024 || u.contains('?') || !u.starts_with("https://")
+                    }) {
+                        s.cover_url = None
+                    }
+                    s
+                })
+                .collect(),
+        });
+        self.0.truncate(MAX_BATCHES);
+    }
+}
 fn search_one(p: Platform, query: &str, limit: usize) -> Vec<Song> {
-    match p {
+    static CACHE: LazyLock<Mutex<DirectoryCache>> = LazyLock::new(Default::default);
+    let buffered = matches!(p, Platform::QQ | Platform::Kugou | Platform::Migu);
+    if buffered {
+        if let Ok(mut cache) = CACHE.lock() {
+            if let Some(hit) = cache.hit(p, query, limit, Instant::now()) {
+                return hit;
+            }
+        }
+    }
+    // Never hold the cache lock during a network request.
+    let mut rows = match p {
         Platform::Kuwo => search_kuwo(query, limit),
         Platform::QQ => search_qq(query, limit),
         Platform::Netease => search_netease(query, limit),
         Platform::Kugou => search_more::kugou(query, limit),
         Platform::Migu => search_more::migu(query, limit),
         Platform::Open | Platform::Local => Vec::new(),
+    };
+    if buffered {
+        exact_first(&mut rows, query);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.remember(p, query, limit, &rows, Instant::now());
+        }
     }
+    rows
 }
 
 // One slow directory must not hold back results from the others. Keep the
@@ -607,6 +711,41 @@ mod tests {
         assert_eq!(interleave(results).len(), 8);
         assert!(search_all("  ", SearchFilter::All, 2).is_empty());
         assert!(search_all("test", SearchFilter::Migu, 0).is_empty());
+    }
+    #[test]
+    fn directory_cache_is_bounded_positive_and_never_crosses_queries_or_platforms() {
+        for p in [Platform::QQ, Platform::Kugou, Platform::Migu] {
+            let mut cache = DirectoryCache::default();
+            let now = Instant::now();
+            let mut s = song(p, "one");
+            s.cover_url = Some("https://example.invalid/pic?token=private".into());
+            cache.remember(p, "q", 10, &[s.clone(), song(p, "two")], now);
+            cache.remember(p, "q", 10, &[], now);
+            let hit = cache.hit(p, "q", 1, now).unwrap();
+            assert_eq!(hit.len(), 1);
+            assert!(hit[0].cover_url.is_none());
+            assert!(cache.hit(p, "q", 11, now).is_none());
+            assert!(cache.hit(p, "q2", 1, now).is_none());
+            assert!(cache.hit(Platform::Kuwo, "q", 1, now).is_none());
+            assert!(cache.hit(p, "q", 1, now + RECENT_TTL).is_none());
+            for i in 0..MAX_BATCHES + 2 {
+                cache.remember(p, &i.to_string(), 1, std::slice::from_ref(&s), now)
+            }
+            assert_eq!(cache.0.len(), MAX_BATCHES);
+        }
+    }
+    #[test]
+    fn exact_title_and_artist_beat_a_live_or_cover_hit_without_relabelling_them() {
+        let mut exact = song(Platform::Kugou, "a");
+        exact.title = "样本".into();
+        exact.artist = "演唱者".into();
+        let mut live = exact.clone();
+        live.title.push_str(" (Live)");
+        let mut other = exact.clone();
+        other.artist = "其他".into();
+        let mut rows = [live.clone(), other.clone(), exact.clone()];
+        exact_first(&mut rows, "演唱者 样本");
+        assert_eq!(rows, [exact, live, other]);
     }
     #[test]
     #[ignore = "metadata only, requires access to all five public catalogues"]

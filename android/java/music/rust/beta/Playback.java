@@ -69,8 +69,10 @@ public class Playback extends Service {
  final Runnable warmNext=new Runnable(){
   public void run(){
    if(!ready||!want||player==null)return;
-   if(player.isPlaying())call("warm",obj("pos",pos()/1000,"total",duration/1000));
-   main.postDelayed(this,2000);
+   int position=pos();
+   if(player.isPlaying())call("warm",obj("pos",position/1000.0,"total",duration/1000.0));
+   int untilWarm=duration-position-30000;
+   main.postDelayed(this,untilWarm>0?Math.min(untilWarm,2000):2000);
   }
  };
  void start(){
@@ -79,7 +81,7 @@ public class Playback extends Service {
    if(!focused)focused=manager.requestAudioFocus(focus)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
    if(!focused){pause();return;}
    player.start();
-   main.removeCallbacks(warmNext);main.postDelayed(warmNext,2000);
+   main.removeCallbacks(warmNext);main.post(warmNext);
   }
   publish();
  }

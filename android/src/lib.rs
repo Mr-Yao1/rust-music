@@ -258,8 +258,8 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     list.index,
                     list.mode == 2,
                     q,
-                    arg["pos"].as_u64().unwrap_or(0),
-                    arg["total"].as_u64().unwrap_or(0),
+                    arg["pos"].as_f64().unwrap_or(0.0),
+                    arg["total"].as_f64().unwrap_or(0.0),
                 );
             }
             return Ok(json!({}));
@@ -399,11 +399,14 @@ fn open_catalogue_bridge() {
         (7, "ccMixter"),
         (8, "National Jukebox"),
         (9, "Keynata Commons"),
+        (10, "跨平台匹配 · 酷我 / GD"),
+        (11, "Audius"),
+        (12, "hearthis.at"),
     ] {
         assert_eq!(items[i]["name"], name);
         assert_eq!(items[i]["connected"], true);
     }
-    for i in [7, 9] {
+    for i in [7, 9, 10, 11, 12] {
         assert_eq!(
             call("sources", json!({"action":"disable","i":i}))["rows"][i as usize]["enabled"],
             false
@@ -419,10 +422,17 @@ fn open_catalogue_bridge() {
         .results
         .iter()
         .any(|s| s.platform == Platform::Open && s.id == "loc-33811"));
-    for i in [7, 9] {
+    for i in [7, 9, 10, 11, 12] {
         call("sources", json!({"action":"enable","i":i}));
     }
-    fs::remove_file(root.join("sources.json")).unwrap();
+    let prefs = root.join("sources-v2.json");
+    let result: Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+    assert_eq!(
+        result["enabled"].as_array().unwrap().len(),
+        resolver::sources::COUNT
+    );
+    assert!(!root.join("sources.json").exists());
+    fs::remove_file(prefs).unwrap();
     fs::remove_dir(root.join("cache")).unwrap();
     fs::remove_dir(root.join("covers")).unwrap();
     fs::remove_dir(root).unwrap();
