@@ -1,9 +1,7 @@
 //! Permanent downloads are separate from playback cache and use their own quality.
 use crate::{
     model::{Lang, Quality, Song},
-    resolver,
-    search::http_client,
-    storage,
+    resolver, storage,
 };
 use std::{
     fs::{self, File},
@@ -99,7 +97,11 @@ pub fn prepare(dir: &Path) -> Result<(), ()> {
     }
     fs::create_dir_all(dir).map_err(|_| ())?;
     let path = dir.canonicalize().map_err(|_| ())?;
-    for cache in [storage::cache_dir(), storage::cover_cache_dir()] {
+    for cache in [
+        storage::cache_dir(),
+        storage::cover_cache_dir(),
+        storage::app_dir().join("peers"),
+    ] {
         if let Ok(p) = cache.canonicalize() {
             if path.starts_with(&p)
                 || path
@@ -211,7 +213,7 @@ fn save(
                 last = n;
             }
         }
-        if n < 30000 || expected.is_some_and(|v| v != n) {
+        if (n < 30000 && !song.id.starts_with("peer://")) || expected.is_some_and(|v| v != n) {
             return Err(bad());
         }
         file.sync_all().map_err(|_| disk())?;
@@ -272,20 +274,32 @@ pub fn download(
             "Select another download folder",
         )
     })?;
-    let resolved = resolver::resolve_url_for_song(&http_client(12), song, quality)
-        .ok_or_else(|| tr("音源暂不可用", "Source unavailable"))?;
-    let response = http_client(180)
-        .get(resolved.url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| {
-            tr(
-                "下载失败，请检查网络或音源",
-                "Download failed. Check network or source",
-            )
-        })?;
-    let size = response.content_length();
-    save(response, size, dir, song, quality, lang, progress)
+    if song.platform == crate::model::Platform::Local {
+        let id = song
+            .id
+            .strip_prefix("peer://")
+            .ok_or_else(|| tr("请使用原始本地文件", "Use the original file"))?;
+        let data = resolver::peer::export(id)?;
+        return save(
+            &data[..],
+            Some(data.len() as u64),
+            dir,
+            song,
+            Quality::Q320k,
+            lang,
+            progress,
+        );
+    }
+    let data = resolver::online_download(song, quality, progress)?;
+    save(
+        &data[..],
+        Some(data.len() as u64),
+        dir,
+        song,
+        quality,
+        lang,
+        |_| {},
+    )
 }
 
 #[test]

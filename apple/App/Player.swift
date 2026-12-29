@@ -3,6 +3,36 @@ import AVFoundation
 import MediaPlayer
 import UserNotifications
 
+
+// The Rust reader blocks only on a dedicated worker, never on an audio render callback.
+// At most three small buffers are in flight. The main queue owns all player state.
+private final class PCMFeed {
+    let id: Int
+    let worker = DispatchQueue(label:"music.decode.stream",qos:.userInitiated)
+    private var handle: UnsafeMutableRawPointer?
+    private var rate: UInt32 = 0
+    private var channels: UInt32 = 0
+    var submitted: AVAudioFramePosition = 0
+    var format: AVAudioFormat?
+    init(_ id:Int) { self.id = id }
+    deinit { if let p = handle { rm_pcm_close(p) } }
+    func read() -> AVAudioPCMBuffer? {
+        if handle == nil { handle = rm_pcm_open(UInt64(id), &rate, &channels) }
+        guard let reader = handle, channels > 0,
+              let fmt = AVAudioFormat(standardFormatWithSampleRate:Double(rate),channels:channels) else { return nil }
+        let count = min(32768,max(2048,Int(rate)/4))
+        var samples = [Float](repeating:0,count:count * Int(channels))
+        let frames = samples.withUnsafeMutableBufferPointer { rm_pcm_read(reader,$0.baseAddress,UInt32(count)) }
+        guard frames > 0,let b = AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:AVAudioFrameCount(frames)),
+              let planes = b.floatChannelData else {return nil}
+        b.frameLength = AVAudioFrameCount(frames)
+        for c in 0..<Int(channels) {
+            for i in 0..<Int(frames) { planes[c][i] = samples[i*Int(channels)+c] }
+        }
+        return b
+    }
+}
+
 final class Player: NSObject, ObservableObject {
     @Published var checking = false
     @Published var updateNotice = ""
@@ -121,6 +151,7 @@ final class Player: NSObject, ObservableObject {
     @Published var lines = [Object]()
     @Published var searching = false
     @Published var query = ""
+    @Published var searchScope = 0
     @Published var directory = (try? Core.selectedFolder().lastPathComponent) ?? "请重新选择"
     var current: Object { state["current"] as? Object ?? [:] }
     var rate: Int { state.int("download_format") == 1 ? 0 : Core.rates[state.int("download_quality")] }
@@ -167,12 +198,20 @@ final class Player: NSObject, ObservableObject {
         if op == "heart" || op == "remove" { show(list,name) }
         if op == "preset" { updateEQ() }
     }
-    func search(_ importing:Bool = false) {
-        let text = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !text.isEmpty && !searching else { return }
+    func search(importing playlist:String? = nil) {
+        let text = (playlist ?? query).trimmingCharacters(in:.whitespacesAndNewlines)
+        let importing = playlist != nil
+        let filter = importing ? 0 : searchScope
+        let title = filter == 4 ? "开放曲库" : "搜索结果"
+        guard !searching else { return }
+        if !importing && list == "search" {
+            songs = []
+            name = title
+        }
+        guard !text.isEmpty else { return }
         searching = true
         DispatchQueue.global(qos:.userInitiated).async {
-            let r = Core.call(importing ? "import" : "search",["key":text])
+            let r = Core.call(importing ? "import" : "search",["key":text,"i":filter])
             DispatchQueue.main.async {
                 self.searching = false
                 if !r.str("error").isEmpty { self.message = r.str("error"); return }
@@ -180,7 +219,7 @@ final class Player: NSObject, ObservableObject {
                 if importing {
                     let title = self.state.rows("playlists").first?.str("name") ?? "我的歌单"
                     self.show("pl:"+r.str("id"),title)
-                } else { self.show("search","搜索结果") }
+                } else { self.show("search",title) }
             }
         }
     }
@@ -215,35 +254,119 @@ final class Player: NSObject, ObservableObject {
         }
         eq.globalGain = -(curves[preset].max() ?? 0)
     }
-    func select(_ op:String,_ index:Int = 0) {
-        let result = Core.call(op,["key":list,"i":index])
+    private var feed: PCMFeed?
+    private var pendingRequest: Int?
+    private var desiredPlay = true
+    private var started = false
+    private var seekWhenReady: Double?
+    private func recordStart() {
+        guard playing,!started else {return}
+        started = true
+        change("started")
+        if list == "history" { show("history","最近播放") }
+    }
+    private func watch(_ token:Int) {
+        guard stamp == token,let request = pendingRequest else {return}
+        let id = Core.call("stream",["request":request]).int("id")
+        if id != (feed?.id ?? 0) {
+            if feed != nil {node.stop(); engine.stop(); playing = false;loading = true;feed = nil;progress = 0;publish()}
+            if id > 0 && seekWhenReady == nil {
+                let source = PCMFeed(id)
+                feed = source
+                for _ in 0..<3 {requestBuffer(source)}
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.12) { [weak self] in self?.watch(token) }
+    }
+    private func requestBuffer(_ source:PCMFeed) {
+        source.worker.async { [weak self,weak source] in
+            guard let s = source,let buffer = s.read() else {return}
+            DispatchQueue.main.async {
+                guard let p = self,p.feed === s else {return}
+                let first = s.submitted == 0
+                if first {
+                    s.format = buffer.format
+                    p.length = Double(p.current.int("duration_secs"))
+                    p.offset = 0
+                    p.engine.disconnectNodeOutput(p.node)
+                    p.engine.connect(p.node,to:p.eq,format:buffer.format)
+                    p.updateEQ()
+                }
+                s.submitted += AVAudioFramePosition(buffer.frameLength)
+                p.node.scheduleBuffer(buffer,completionCallbackType:.dataPlayedBack) { [weak p,weak s] _ in
+                    DispatchQueue.main.async {
+                        if let owner = p,let s = s,owner.feed === s {owner.requestBuffer(s)}
+                    }
+                }
+                if first {
+                    p.loading = false
+                    if p.desiredPlay {p.resume();p.recordStart()} else {p.publish()}
+                }
+            }
+        }
+    }
+    private func queueFile(_ f:AVAudioFile,_ start:AVAudioFramePosition) {
+        let token = segment
+        node.scheduleSegment(f,startingFrame:start,frameCount:AVAudioFrameCount(clamping:f.length-start),at:nil,completionCallbackType:.dataPlayedBack) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let p = self,p.segment == token,p.playing else {return}
+                p.select("complete")
+            }
+        }
+    }
+    private func finishAudio(_ audio:Object) {
+        pendingRequest = nil
+        loading = false
+        let early = feed
+        feed = nil
+        if audio.str("via").hasPrefix("备用") {message = audio.str("via")}
+        do {
+            let path = audio.str("uri")
+            guard !path.isEmpty else {throw MusicError(text:audio.str("error"))}
+            let f = try AVAudioFile(forReading: URL(fileURLWithPath:path))
+            guard f.length > 0 else { throw MusicError(text:"音频为空") }
+            file = f
+            length = Double(f.length)/f.processingFormat.sampleRate
+            if let s = early, s.id == audio.int("stream"),s.submitted > 0,s.submitted < f.length,
+               s.format?.isEqual(f.processingFormat) == true,seekWhenReady == nil {
+                // Continue immediately after the frames already submitted to the node.
+                queueFile(f,s.submitted)
+                publish()
+                return
+            }
+            let from = seekWhenReady ?? (early?.id == audio.int("stream") ? progress : 0)
+            seekWhenReady = nil
+            node.stop();engine.stop()
+            engine.disconnectNodeOutput(node)
+            engine.connect(node,to:eq,format:f.processingFormat)
+            updateEQ()
+            schedule(from,play:desiredPlay)
+            recordStart()
+        } catch {
+            node.stop();engine.stop();playing = false;file = nil;progress = 0
+            message = error.localizedDescription
+            publish()
+        }
+    }
+    func select(_ op:String,_ index:Int = 0, key:String? = nil) {
+        let result = Core.call(op,["key":key ?? list,"i":index])
+        if !result.str("error").isEmpty {message = result.str("error");return}
         guard var track = result["current"] as? Object else { message = "请先选择歌曲"; return }
         stamp += 1; segment += 1
         let token = stamp
+        feed = nil;pendingRequest = nil;desiredPlay = true;started = false;seekWhenReady = nil;lastWarmSecond = -1
         node.stop(); engine.stop(); file = nil
         playing = false; loading = true; state = result; progress = 0; length = 0; lines = []
         publish()
         track["request"] = Core.call("source_begin")["request"]
         let requestedTrack = track
+        if !track.str("id").hasPrefix("local://") {pendingRequest = track.int("request");watch(token)}
         Core.network.cancelAllOperations()
         Core.network.addOperation {
             let audio = Core.call("audio",requestedTrack)
             DispatchQueue.main.async {
                 guard self.stamp == token else { return }
-                self.loading = false
-                if audio.str("via").hasPrefix("备用") {self.message = audio.str("via")}
-                let path = audio.str("uri")
-                guard !path.isEmpty else { self.message = audio.str("error");return }
-                do {
-                    let f = try AVAudioFile(forReading: URL(fileURLWithPath:path))
-                    self.file = f
-                    self.length = Double(f.length)/f.processingFormat.sampleRate
-                    self.engine.disconnectNodeOutput(self.node)
-                    self.engine.connect(self.node,to:self.eq,format:f.processingFormat)
-                    self.updateEQ()
-                    self.schedule(0,play:true)
-                    if self.playing { self.change("started"); if self.list == "history" { self.show("history","最近播放") } }
-                } catch { self.message = error.localizedDescription }
+                self.finishAudio(audio)
             }
         }
         DispatchQueue.global(qos:.utility).async {
@@ -252,18 +375,21 @@ final class Player: NSObject, ObservableObject {
         }
     }
     func schedule(_ t:Double,play:Bool) {
-        guard let f = file, f.length > 0 else { return }
-        segment += 1; let token = segment
-        node.stop()
-        let start = min(f.length-1,max(0,Int64(t*f.processingFormat.sampleRate)))
-        offset = Double(start)/f.processingFormat.sampleRate; progress = offset
-        node.scheduleSegment(f,startingFrame:start,frameCount:AVAudioFrameCount(clamping:f.length-start),at:nil,completionCallbackType:.dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let p = self,p.segment == token,p.playing else { return }
-                p.select("complete")
+        guard t.isFinite else {return}
+        desiredPlay = play
+        guard let f = file,f.length > 0 else {
+            if pendingRequest != nil {
+                seekWhenReady = min(length,max(0,t));node.stop();playing = false
+                feed = nil;loading = true;progress = seekWhenReady ?? 0;publish()
             }
+            return
         }
-        if play { resume() } else { publish() }
+        segment += 1
+        node.stop()
+        let start = min(f.length-1,max(0,Int64(min(length,t)*f.processingFormat.sampleRate)))
+        offset = Double(start)/f.processingFormat.sampleRate; progress = offset
+        queueFile(f,start)
+        if play {resume()} else {publish()}
     }
     private var lastWarmSecond = -1
     func tick() {
@@ -276,7 +402,8 @@ final class Player: NSObject, ObservableObject {
         }
     }
     func resume() {
-        guard file != nil else { if !loading {select("state")};return }
+        desiredPlay = true
+        guard file != nil || (feed?.submitted ?? 0) > 0 else { if !loading {select("state")};return }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -284,10 +411,10 @@ final class Player: NSObject, ObservableObject {
             try session.setActive(true)
             #endif
             if !engine.isRunning { try engine.start() }
-            node.play(); playing = true; publish()
+            node.play(); playing = true; publish();recordStart()
         } catch { message = error.localizedDescription; playing = false }
     }
-    func pause() { tick();node.pause();playing = false;publish() }
+    func pause() { desiredPlay = false;tick();node.pause();playing = false;publish() }
     func toggle() { if playing {pause()} else {resume()} }
     private func publish() {
         let info = MPNowPlayingInfoCenter.default()

@@ -215,6 +215,49 @@ mod tests {
     }
     #[test]
     fn cores_in_sync() {
+        macro_rules! identical {
+            ($file:literal) => {
+                assert_eq!(
+                    include_bytes!($file),
+                    include_bytes!(concat!("../android/src/", $file))
+                );
+                assert_eq!(
+                    include_bytes!($file),
+                    include_bytes!(concat!("../apple/core/src/", $file))
+                );
+            };
+        }
+        identical!("public_mesh.rs");
+        identical!("public_mesh/network.rs");
+        identical!("public_mesh/wire.rs");
+        identical!("public_mesh/transfer.rs");
+        identical!("public_mesh/discovery.rs");
+        identical!("public_mesh/tests.rs");
+        identical!("peer.rs");
+        identical!("peer/wire.rs");
+        identical!("peer/library.rs");
+        identical!("peer/transport.rs");
+        identical!("peer/transfer.rs");
+        identical!("peer/traffic.rs");
+        identical!("peer/swarm.rs");
+        identical!("peer/discovery.rs");
+        identical!("peer/tests.rs");
+        assert_eq!(
+            include_bytes!("community.rs"),
+            include_bytes!("../android/src/community.rs")
+        );
+        assert_eq!(
+            include_bytes!("community.rs"),
+            include_bytes!("../apple/core/src/community.rs")
+        );
+        assert_eq!(
+            include_bytes!("stream.rs"),
+            include_bytes!("../android/src/stream.rs")
+        );
+        assert_eq!(
+            include_bytes!("stream.rs"),
+            include_bytes!("../apple/core/src/stream.rs")
+        );
         assert_eq!(
             include_bytes!("prewarm.rs"),
             include_bytes!("../android/src/prewarm.rs")
@@ -222,6 +265,54 @@ mod tests {
         assert_eq!(
             include_bytes!("prewarm.rs"),
             include_bytes!("../apple/core/src/prewarm.rs")
+        );
+        assert!(
+            include_bytes!("keynata.rs").as_slice()
+                == include_bytes!("../android/src/keynata.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("keynata.rs").as_slice()
+                == include_bytes!("../apple/core/src/keynata.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("jukebox.rs").as_slice()
+                == include_bytes!("../android/src/jukebox.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("jukebox.rs").as_slice()
+                == include_bytes!("../apple/core/src/jukebox.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("jukebox.tsv").as_slice()
+                == include_bytes!("../android/src/jukebox.tsv").as_slice()
+        );
+        assert!(
+            include_bytes!("jukebox.tsv").as_slice()
+                == include_bytes!("../apple/core/src/jukebox.tsv").as_slice()
+        );
+        assert!(
+            include_bytes!("ccmixter.rs").as_slice()
+                == include_bytes!("../android/src/ccmixter.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("ccmixter.rs").as_slice()
+                == include_bytes!("../apple/core/src/ccmixter.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("failures.rs").as_slice()
+                == include_bytes!("../android/src/failures.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("failures.rs").as_slice()
+                == include_bytes!("../apple/core/src/failures.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("search.rs").as_slice()
+                == include_bytes!("../android/src/search.rs").as_slice()
+        );
+        assert!(
+            include_bytes!("search.rs").as_slice()
+                == include_bytes!("../apple/core/src/search.rs").as_slice()
         );
         assert_eq!(
             include_bytes!("sources.rs"),

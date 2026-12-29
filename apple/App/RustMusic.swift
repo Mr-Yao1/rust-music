@@ -40,6 +40,17 @@ extension View {
             .background(.regularMaterial,in:RoundedRectangle(cornerRadius:16,style:.continuous))
     }
 }
+private extension Dictionary where Key == String, Value == Any {
+    var displayArtist: String {
+        let artist = str("artist")
+        guard str("platform") == "Open" else { return artist }
+        return artist.isEmpty ? "公开" : "公开 · " + artist
+    }
+    var trackDuration: String {
+        let seconds = int("duration_secs")
+        return seconds > 0 ? String(format:"%02d:%02d",seconds / 60,seconds % 60) : "--:--"
+    }
+}
 struct Home: View {
     @ObservedObject var p:Player
     @Environment(\.scenePhase) private var scenePhase
@@ -74,13 +85,7 @@ struct Home: View {
                         if p.searching || p.loading { ProgressView().controlSize(.small) }
                         if page == 0 { Button { folder = false;picker = true } label:{Label("导入",systemImage:"plus")} }
                     }
-                    if page == 0 || page == 1 {
-                        HStack {
-                            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                            TextField("歌曲或歌手",text:$p.query).textFieldStyle(.plain).onSubmit {p.search()}
-                            Button("搜索") {p.search()}.disabled(p.searching)
-                        }.panel()
-                    }
+                    if page == 0 || page == 1 { searchBox }
                     if !p.updateBanner.isEmpty {
                         HStack {
                             Label(p.updateBanner,systemImage:"arrow.down.circle").font(.subheadline)
@@ -110,7 +115,7 @@ struct Home: View {
                             Image(systemName:"waveform").font(.title2).foregroundColor(.accentColor)
                             VStack(alignment:.leading) {
                                 Text(p.current.str("title")).font(.headline).lineLimit(1)
-                                Text(p.current.str("artist")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(p.current.displayArtist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
                         }.contentShape(Rectangle())
@@ -130,17 +135,13 @@ struct Home: View {
             #endif
         }
         .background(LinearGradient(colors:[Color.indigo.opacity(0.15),Color.gray.opacity(0.09),Color.blue.opacity(0.13)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
-        .onAppear { p.checkIfDue() }
-        .onChange(of:scenePhase) { phase in if phase == .active { p.checkIfDue() } }
-        .onChange(of:p.searching){ active in if !active {page = 1} }
-        .confirmationDialog("切换音源并播放",isPresented:$showSources,titleVisibility:.visible) {
-            Button(choices.contains(where: {$0.flag("selected")}) ? "自动选择" : "✓ 自动选择"){playSource(nil)}
-            ForEach(choices.indices,id:\.self) { i in
-                let row = choices[i]
-                Button((row.flag("selected") ? "✓ " : "") + row.str("name") + (row.flag("last") ? " · 上次成功" : "")){playSource(row.int("id"))}
-            }
-            Button("取消",role:.cancel){}
+        .onAppear { p.checkIfDue();DeviceRuntime.shared.setForeground(scenePhase == .active) }
+        .onChange(of:scenePhase) { phase in
+            DeviceRuntime.shared.setForeground(phase == .active)
+            if phase == .active { p.checkIfDue() }
         }
+        .onChange(of:p.searching){ active in if !active {page = 1} }
+        .sheet(isPresented:$showSources){sourcePicker}
         .sheet(isPresented:$showPlayer){NowPlaying(p:p)}
         .alert("检查更新",isPresented:$p.showUpdate) {
             if let url = p.projectURL {
@@ -158,7 +159,7 @@ struct Home: View {
         .alert("导入在线歌单",isPresented:$importer) {
             TextField("歌单链接或 ID",text:$share)
             Button("取消",role:.cancel){}
-            Button("导入"){p.query = share;p.search(true)}
+            Button("导入"){p.search(importing:share)}.disabled(p.searching)
         }
         .fileImporter(isPresented:$picker,allowedContentTypes:folder ? [.folder] : [.audio],allowsMultipleSelection:!folder) { result in
             do {
@@ -168,6 +169,24 @@ struct Home: View {
                 } else if !urls.isEmpty { p.add(urls);page = 1 }
             } catch {p.message = error.localizedDescription}
         }
+    }
+    private var searchBox: some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField("歌曲或歌手",text:$p.query).textFieldStyle(.plain).onSubmit {p.search()}
+                Button("搜索") {p.search()}
+            }
+            Picker("搜索范围",selection:$p.searchScope) {
+                Text("综合搜索").tag(0)
+                Text("开放曲库").tag(4)
+            }.labelsHidden().pickerStyle(.segmented)
+                .onChange(of:p.searchScope) { _ in p.search() }
+            if p.searchScope == 4 {
+                Text("独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+        }.disabled(p.searching).panel()
     }
     func choose(_ i:Int) {
         if i == 2 {p.show("queue","播放队列")}
@@ -207,7 +226,9 @@ struct Home: View {
                 p.change("collect",0,String(p.list.dropFirst(3)));p.message = "已保存到收藏歌单"
             }.buttonStyle(.bordered)
         }
-        if p.songs.isEmpty { Text("这里还没有歌曲").foregroundStyle(.secondary).padding() }
+        if p.songs.isEmpty && !p.searching {
+            Text(p.list == "search" ? "试试其他关键词" : "这里还没有歌曲").foregroundStyle(.secondary).padding()
+        }
         ForEach(p.songs.indices,id:\.self) { i in
             let s = p.songs[i]
             HStack {
@@ -216,9 +237,10 @@ struct Home: View {
                         Text("\(i+1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width:30)
                         VStack(alignment:.leading) {
                             Text(s.str("title")).font(.headline).lineLimit(1)
-                            Text(s.str("artist")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(s.displayArtist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        Spacer()
+                        Spacer(minLength:0)
+                        Text(s.trackDuration).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 Menu {options(s,i)} label:{ Image(systemName:"ellipsis.circle").font(.title3) }.fixedSize()
@@ -229,7 +251,39 @@ struct Home: View {
     @State private var selectedIndex = 0
     @State private var selectedSong:Object = [:]
     @State private var choices:[Object] = []
+    private var sourcePicker: some View {
+        VStack(spacing:12) {
+            HStack {
+                Text("切换音源并播放").font(.headline)
+                Spacer()
+                Button("取消",role:.cancel){showSources = false}
+            }
+            ScrollView {
+                VStack(spacing:6) {
+                    sourceOption("自动选择",nil,!choices.contains { $0.flag("selected") })
+                    ForEach(choices.indices,id:\.self) { i in
+                        let row = choices[i]
+                        let label = row.str("name") + (row.flag("last") ? " · 上次成功" : "")
+                        sourceOption(label,row.int("id"),row.flag("selected"))
+                    }
+                }
+            }
+        }.padding(16)
+        #if os(macOS)
+        .frame(width:360,height:420)
+        #endif
+    }
+    private func sourceOption(_ label:String,_ id:Int?,_ checked:Bool) -> some View {
+        Button { playSource(id) } label: {
+            HStack {
+                Text(label)
+                Spacer()
+                if checked { Image(systemName:"checkmark").foregroundColor(.accentColor) }
+            }.panel().contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
     private func playSource(_ id:Int?) {
+        showSources = false
         guard p.songs.indices.contains(selectedIndex), p.songs[selectedIndex].str("id") == selectedSong.str("id"),
             p.songs[selectedIndex].str("platform") == selectedSong.str("platform") else { p.message = "列表已更新，请重新选择"; return }
         let reply = Core.call("sources",["song":selectedSong,"i":id ?? 0,"action":id == nil ? "auto" : "choose"])
@@ -238,7 +292,7 @@ struct Home: View {
     }
     @ViewBuilder func options(_ song:Object,_ idx:Int) -> some View {
         Button("播放"){p.select("play",idx)}
-        if song.str("platform") != "Local" {
+        if song.str("platform") != "Local" && song.str("platform") != "Open" {
             Button("切换音源") {
                 selectedIndex = idx
                 selectedSong = song
@@ -271,7 +325,7 @@ struct NowPlaying: View {
                 Button {p.change("heart")} label:{Image(systemName:p.state.flag("fav") ? "heart.fill" : "heart")}
             }
             Text(p.current.str("title")).font(.title.bold()).lineLimit(1)
-            Text(p.current.str("artist")).foregroundStyle(.secondary)
+            Text(p.current.displayArtist).foregroundStyle(.secondary)
             if p.lines.isEmpty {
                 Spacer();Image(systemName:"waveform").font(.system(size:70)).foregroundColor(.accentColor);Spacer()
             } else { lyrics }
@@ -331,6 +385,7 @@ struct SettingsPanel:View {
         }
         Section {
             Text("音源管理").font(.headline).padding(.top)
+            DeviceSettings(p:p)
             SourcePanel()
             SourceLog()
             Text("曲库连接（可选）").font(.headline)
@@ -409,6 +464,10 @@ struct LibraryRow:View {
 
 struct SourcePanel:View {
     @State private var warm = true
+    @State private var stream = true
+    @State private var smart = true
+    @State private var community = false
+    @State private var buffer = false
     @State private var rows:[Object] = []
     @State private var testing = Set<Int>()
     @State private var notice = ""
@@ -416,6 +475,10 @@ struct SourcePanel:View {
         let state = Core.call("sources")
         rows = state.rows("rows")
         warm = state.flag("warm")
+        stream = state.flag("stream")
+        buffer = state.flag("buffer")
+        smart = state.flag("smart")
+        community = state.flag("community")
     }
     private func edit(_ action:String,_ id:Int = 0) {
         let result = Core.call("sources",["action":action,"i":id])
@@ -423,6 +486,10 @@ struct SourcePanel:View {
         if notice.isEmpty {
             rows = result.rows("rows")
             warm = result.flag("warm")
+            stream = result.flag("stream")
+            buffer = result.flag("buffer")
+            smart = result.flag("smart")
+            community = result.flag("community")
             if action == "forget" { notice = "已清除成功记录，保留手动选择" }
         }
     }
@@ -456,9 +523,17 @@ struct SourcePanel:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:8) {
+            Toggle("流式播放",isOn:Binding(get:{stream},set:{edit($0 ? "stream_on" : "stream_off")}))
+            Text("先校验开头和时长，完整校验后写入缓存。").font(.caption).foregroundStyle(.secondary)
+            Toggle("智能音源排序",isOn:Binding(get:{smart},set:{edit($0 ? "smart_on" : "smart_off")}))
+            Text("参考近期响应速度与成功率，保留单曲首选。").font(.caption).foregroundStyle(.secondary)
+            Toggle("社区音源统计",isOn:Binding(get:{community},set:{edit($0 ? "community_on" : "community_off")}))
+            Text("与已配对设备交换测速汇总。公共 P2P 加速在「设备互联」中单独设置。").font(.caption).foregroundStyle(.secondary)
             Toggle("预热下一首",isOn:Binding(get:{warm},set:{edit($0 ? "warm_on" : "warm_off")}))
-            Text("提前查询默认音源的播放地址，不下载音频。").font(.caption).foregroundStyle(.secondary)
-            Text("优先尝试单曲指定和上次成功的音源，再按列表顺序切换。公开目录按歌名或歌手查找公有领域及 CC0 录音。").font(.caption).foregroundStyle(.secondary)
+            Text("提前查询默认音源的播放地址。").font(.caption).foregroundStyle(.secondary)
+            Toggle("提前缓冲下一首",isOn:Binding(get:{buffer},set:{edit($0 ? "buffer_on" : "buffer_off")}))
+            Text("开启时同时启用预热。曲末预取开头 256 KiB，会额外消耗流量。").font(.caption).foregroundStyle(.secondary)
+            Text("优先尝试单曲指定和上次成功的音源，速度接近时沿用列表顺序。公开目录按歌名或歌手查找公有领域及 CC0 录音。").font(.caption).foregroundStyle(.secondary)
             ForEach(rows.indices,id:\.self) { i in source(rows[i],i) }
             HStack {
                 Button("恢复默认顺序"){edit("reset")}

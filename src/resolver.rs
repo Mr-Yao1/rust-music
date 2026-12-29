@@ -1,11 +1,11 @@
 use crate::model::{LyricLine, Platform, Quality, ResolvedAudio, Song};
-use crate::search::{http_client, search_kuwo, search_netease};
+use crate::search::http_client;
 use crate::storage;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -18,6 +18,7 @@ const XINGHAI_HOSTS: [&str; 2] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue {
     Timeout,
+    ConnectTimeout,
     Connect,
     Dns,
     Tls,
@@ -30,12 +31,29 @@ enum Issue {
 }
 impl Issue {
     fn network(e: reqwest::Error) -> Self {
-        if e.is_timeout() {
+        if e.is_timeout() && e.is_connect() {
+            Self::ConnectTimeout
+        } else if e.is_timeout() {
             Self::Timeout
         } else if e.is_connect() {
-            return Self::connection_cause(&e);
+            Self::connection_cause(&e)
         } else {
             Self::Invalid
+        }
+    }
+    fn body(e: std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match e.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Timeout,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => Self::Reset,
+            _ if e
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout) =>
+            {
+                Self::Timeout
+            }
+            _ => Self::Connect,
         }
     }
     fn connection_cause(e: &(dyn std::error::Error + 'static)) -> Self {
@@ -71,6 +89,7 @@ impl Issue {
     }
     fn message(self) -> String {
         match self {
+            Self::ConnectTimeout => "连接解析服务超时，请检查网络或稍后重试".into(),
             Self::Timeout => "解析服务响应超时，请稍后重试".into(),
             Self::Dns => "域名解析失败".into(),
             Self::Tls => "TLS 握手或证书验证失败".into(),
@@ -88,6 +107,7 @@ impl Issue {
         matches!(
             self,
             Self::Timeout
+                | Self::ConnectTimeout
                 | Self::Connect
                 | Self::Dns
                 | Self::Tls
@@ -122,7 +142,7 @@ fn read_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, Issue>
     response(request)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Issue::Connect)?;
+        .map_err(Issue::body)?;
     if bytes.len() > 256 * 1024 {
         return Err(Issue::Invalid);
     }
@@ -132,7 +152,11 @@ fn read_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, Issue>
 // Never report credentials, query strings or temporary playback links in errors.
 #[derive(Default)]
 struct Gateway {
+    pending: Option<Refresh>,
+    last_success: Option<(Duration, Instant)>,
     last_failure: Option<Instant>,
+    failures: u8,
+    settled: Option<Instant>,
     token: Option<(String, Instant)>,
     cooldown: Option<(Issue, Instant)>,
 }
@@ -142,36 +166,61 @@ impl Gateway {
             .filter(|(_, until)| *until > now)
             .map(|(e, _)| e)
     }
+    fn reset(&mut self) {
+        self.cooldown = None;
+        self.failures = 0;
+        self.last_failure = None;
+    }
     fn record(&mut self, issue: Option<Issue>, now: Instant) {
         // A late success from a parallel request must not cancel a rate limit.
         if self.blocked(now) == Some(Issue::Http(429)) && issue != Some(Issue::Http(429)) {
             return;
         }
-        self.cooldown = None;
+        self.settled = Some(now);
         match issue {
             Some(e @ Issue::Http(429)) => {
-                self.last_failure = None;
+                self.reset();
                 self.cooldown = Some((e, now + Duration::from_secs(60)));
             }
             Some(e) if e.transient() => {
-                if self
-                    .last_failure
+                // A second completion while the circuit is already open
+                // does not extend the timer or advance the backoff.
+                if self.blocked(now).is_some() {
+                    return;
+                }
+                // Start the retry window at the end of a previous pause, so
+                // the longest pause cannot reset its own failure streak.
+                let baseline = self.cooldown.map(|(_, until)| until).or(self.last_failure);
+                self.failures = if baseline
                     .is_some_and(|t| now.saturating_duration_since(t) < FAILURE_WINDOW)
                 {
-                    self.last_failure = None;
-                    self.cooldown = Some((e, now + Duration::from_secs(20)));
+                    self.failures.saturating_add(1).min(5)
                 } else {
-                    self.last_failure = Some(now);
-                }
+                    1
+                };
+                self.last_failure = Some(now);
+                self.cooldown = match self.failures {
+                    0 | 1 => None,
+                    n => {
+                        let secs = (20_u64 << (n - 2)).min(120);
+                        Some((e, now + Duration::from_secs(secs)))
+                    }
+                };
             }
-            _ => self.last_failure = None,
+            _ => self.reset(),
         }
     }
     fn reachable(&mut self, now: Instant) {
-        if self.blocked(now) != Some(Issue::Http(429)) {
-            self.cooldown = None;
-            self.last_failure = None;
+        self.record(None, now)
+    }
+    fn observe(&mut self, start: Instant, issue: Option<Issue>, now: Instant) -> bool {
+        // Overlapping requests can await one token job. A late failure must
+        // not count it twice or override a newer successful probe.
+        if issue.is_some_and(Issue::transient) && self.settled.is_some_and(|at| at > start) {
+            return false;
         }
+        self.record(issue, now);
+        true
     }
 }
 // A track can be matched against several catalogs. One transport outage must
@@ -180,18 +229,51 @@ struct GatewayPass<'a> {
     speculative: bool,
     failed: [Option<Issue>; XINGHAI_HOSTS.len()],
     active: &'a dyn Fn() -> bool,
+    opened: Instant,
+    request_started: Instant,
+    sent: bool,
 }
 impl<'a> GatewayPass<'a> {
     fn new(active: &'a dyn Fn() -> bool) -> Self {
+        let now = Instant::now();
         Self {
             speculative: false,
             failed: [None; XINGHAI_HOSTS.len()],
             active,
+            opened: now,
+            request_started: now,
+            sent: false,
+        }
+    }
+    // Only real outcomes should affect a catalog's success rate. Replaying
+    // the reason from a skipped gateway is not a new network observation.
+    fn attempted(&self) -> bool {
+        self.sent && (self.active)()
+    }
+
+    // Eligibility may shrink during a playback but never grow. Snapshot all
+    // hosts before the first blocking operation, even if the preferred one
+    // is not itself cooling. A future playback gets a fresh snapshot.
+    fn freeze(&mut self, states: &[Mutex<Gateway>]) -> Result<(), Issue> {
+        for (failed, state) in self.failed.iter_mut().zip(states) {
+            let blocked = state.lock().ok().and_then(|g| g.blocked(self.opened));
+            if blocked == Some(Issue::Http(429)) || *failed == Some(Issue::Http(429)) {
+                self.failed.fill(Some(Issue::Http(429)));
+                return Err(Issue::Http(429));
+            }
+            if failed.is_none() {
+                *failed = blocked;
+            }
+        }
+        if (self.active)() {
+            Ok(())
+        } else {
+            Err(Issue::Missing)
         }
     }
 }
-static GATEWAYS: std::sync::LazyLock<[Mutex<Gateway>; 2]> =
-    std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::new(Gateway::default())));
+static GATEWAYS: std::sync::LazyLock<Gateways> =
+    std::sync::LazyLock::new(|| Arc::new(std::array::from_fn(|_| Mutex::new(Gateway::default()))));
 
 fn installation_id(dir: &std::path::Path) -> std::io::Result<String> {
     use ring::rand::{SecureRandom, SystemRandom};
@@ -266,42 +348,220 @@ fn check_code(json: &Value) -> Result<(), Issue> {
         _ => Ok(()),
     }
 }
+// Only token preparation may overlap across endpoints. All callers sharing a
+// cold host join the same short-lived job. A cancelled song never starts an
+// audio lookup after its token arrives. At most one worker per host can run.
+type Gateways = Arc<[Mutex<Gateway>; 2]>;
+type Refresh = Arc<OnceLock<Result<String, Issue>>>;
+const STAGGER: Duration = Duration::from_millis(620);
+const POLL: Duration = Duration::from_millis(12);
+struct Ticket {
+    cached: bool,
+    value: Refresh,
+}
+fn limited(states: &[Mutex<Gateway>]) -> bool {
+    let now = Instant::now();
+    states.iter().any(|s| {
+        s.lock()
+            .is_ok_and(|g| g.blocked(now) == Some(Issue::Http(429)))
+    })
+}
+fn prepare_token(
+    states: &Gateways,
+    i: usize,
+    load: impl FnOnce(&Mutex<Gateway>) -> Result<String, Issue> + Send + 'static,
+) -> Ticket {
+    let mut g = states[i].lock().unwrap();
+    if let Some((value, _)) = g.token.as_ref().filter(|(_, t)| *t > Instant::now()) {
+        return Ticket {
+            cached: true,
+            value: Arc::new(OnceLock::from(Ok(value.clone()))),
+        };
+    }
+    if let Some(value) = &g.pending {
+        return Ticket {
+            cached: false,
+            value: value.clone(),
+        };
+    }
+    let value = Refresh::default();
+    g.pending = Some(value.clone());
+    drop(g);
+    let complete = value.clone();
+    let hosts = states.clone();
+    if std::thread::Builder::new()
+        .name("resolver-session".into())
+        .spawn(move || {
+            let already_limited = limited(&*hosts);
+            let result = if already_limited {
+                Err(Issue::Http(429))
+            } else {
+                load(&hosts[i])
+            };
+            let mut g = hosts[i].lock().unwrap();
+            // The initiator may already have returned on a faster gateway.
+            if !already_limited && result == Err(Issue::Http(429)) {
+                g.record(Some(Issue::Http(429)), Instant::now());
+            }
+            let _ = complete.set(result);
+            g.pending = None;
+        })
+        .is_err()
+    {
+        let _ = value.set(Err(Issue::Connect));
+        states[i].lock().unwrap().pending = None;
+    }
+    Ticket {
+        cached: false,
+        value,
+    }
+}
+
+fn begin_token(client: &Client, i: usize) -> Ticket {
+    let c = client.clone();
+    prepare_token(&GATEWAYS, i, move |state| {
+        fetch_token(&c, XINGHAI_HOSTS[i], state)
+    })
+}
+
+fn check_active(
+    states: &[Mutex<Gateway>],
+    active: &dyn Fn() -> bool,
+    tickets: &[Option<Ticket>; 2],
+) -> Result<(), Issue> {
+    if limited(states) {
+        return Err(Issue::Http(429));
+    }
+    for t in tickets.iter().flatten() {
+        match t.value.get() {
+            Some(Err(Issue::Http(401 | 403) | Issue::Restricted)) => return Err(Issue::Restricted),
+            Some(Err(e @ (Issue::Http(429) | Issue::Storage))) => return Err(*e),
+            _ => (),
+        }
+    }
+    if active() {
+        Ok(())
+    } else {
+        Err(Issue::Missing)
+    }
+}
+
+// No second business request on a slow response. If startup itself lags,
+// prepare the second host, then resolve on the first ready session only.
+// An immediate failure still uses the normal sequential fallback.
+fn warm_order(
+    states: &[Mutex<Gateway>],
+    first: usize,
+    active: &dyn Fn() -> bool,
+    tickets: &mut [Option<Ticket>; 2],
+    start: impl Fn(usize) -> Ticket,
+) -> Result<usize, Issue> {
+    check_active(states, active, tickets)?;
+    let at = Instant::now();
+    if states[first].lock().is_ok_and(|g| g.blocked(at).is_some()) {
+        return Ok(first);
+    }
+    tickets[first] = Some(start(first));
+    loop {
+        check_active(states, active, tickets)?;
+        for i in [first, 1 - first] {
+            if tickets[i].as_ref().is_some_and(|t| t.value.get().is_some()) {
+                return Ok(i);
+            }
+        }
+        if at.elapsed() >= STAGGER && tickets[1 - first].is_none() {
+            if states[1 - first]
+                .lock()
+                .is_ok_and(|g| g.blocked(Instant::now()).is_some())
+            {
+                return Ok(first);
+            }
+            tickets[1 - first] = Some(start(1 - first));
+        } else {
+            std::thread::sleep(POLL)
+        }
+    }
+}
+
+fn recent_host(states: &[Mutex<Gateway>], now: Instant) -> Option<usize> {
+    let recent = |i: usize| {
+        states
+            .get(i)?
+            .lock()
+            .ok()?
+            .last_success
+            .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(180))
+            .map(|(delay, _)| delay)
+    };
+    let margin = Duration::from_millis(150);
+    match (recent(0), recent(1)) {
+        (Some(a), Some(b)) if a + margin < b => Some(0),
+        (Some(a), Some(b)) if b + margin < a => Some(1),
+        (None, Some(_)) => Some(1),
+        _ => None,
+    }
+}
+
+fn preferred(states: &[Mutex<Gateway>]) -> usize {
+    if let Some(i) = recent_host(states, Instant::now()) {
+        if sources::options().2 {
+            return i;
+        }
+    }
+    usize::from(states.len() == 2 && playback::public_mesh::prefer_second())
+}
+
 fn resolve_on(
     client: &Client,
-    base: &str,
+    i: usize,
     params: &[(&str, String)],
-    state: &Mutex<Gateway>,
+    active: &dyn Fn() -> bool,
+    tickets: &mut [Option<Ticket>; 2],
 ) -> Resolution {
-    let cached = state
-        .lock()
-        .is_ok_and(|g| g.token.as_ref().is_some_and(|(_, t)| *t > Instant::now()));
-    let mut token = fetch_token(client, base, state)?;
-    let request = |token: &str| {
-        read_json(
+    let hosts = &**GATEWAYS;
+    let mut refreshed = false;
+    let json = loop {
+        check_active(hosts, active, tickets)?;
+        let ticket = tickets[i].get_or_insert_with(|| begin_token(client, i));
+        let cached = ticket.cached;
+        let value = ticket.value.clone();
+        let token = loop {
+            check_active(hosts, active, tickets)?;
+            if let Some(result) = value.get() {
+                break result.clone()?;
+            }
+            std::thread::sleep(POLL)
+        };
+        let result = read_json(
             client
-                .get(base)
+                .get(XINGHAI_HOSTS[i])
                 .query(params)
-                .header("X-Token", token)
+                .header("X-Token", &token)
                 .header("X-Client", "LX-Music-Mobile")
                 .header("Accept", "application/json"),
-        )
-    };
-    let initial = request(&token);
-    let expired = match &initial {
-        Err(Issue::Http(401)) => true,
-        Ok(json) => json["code"] == 401 || json["code"] == "401",
-        _ => false,
-    };
-    let json = if cached && expired {
-        if let Ok(mut g) = state.lock() {
-            g.token = None
+        );
+        let expired = match &result {
+            Err(Issue::Http(401)) => true,
+            Ok(v) => v["code"] == 401 || v["code"] == "401",
+            _ => false,
+        };
+        if !cached || !expired || refreshed {
+            break result?;
         }
-        token = fetch_token(client, base, state)?;
-        request(&token)?
-    } else {
-        initial?
+        // A late 401 must not invalidate a session another request refreshed.
+        if let Ok(mut g) = hosts[i].lock() {
+            if g.token
+                .as_ref()
+                .is_some_and(|(current, _)| *current == token)
+            {
+                g.token = None;
+            }
+        }
+        tickets[i] = None;
+        refreshed = true;
     };
     check_code(&json)?;
+    check_active(hosts, active, tickets)?;
     if json.get("code").is_none() {
         return Err(Issue::Invalid);
     }
@@ -330,34 +590,60 @@ fn resolve_on(
 fn try_hosts(
     states: &[Mutex<Gateway>],
     pass: &mut GatewayPass,
+    run: impl FnMut(usize, &Mutex<Gateway>) -> Resolution,
+) -> Resolution {
+    try_in_order(states, pass, preferred(states), run)
+}
+fn try_in_order(
+    states: &[Mutex<Gateway>],
+    pass: &mut GatewayPass,
+    first: usize,
     mut run: impl FnMut(usize, &Mutex<Gateway>) -> Resolution,
 ) -> Resolution {
+    pass.sent = false;
     let mut reason = Issue::Missing;
-    for (i, state) in states.iter().enumerate() {
+    let mut skipped = Issue::Missing;
+    for index in 0..states.len() {
+        pass.freeze(states)?;
+        let i = if first == 1 { 1 - index } else { index };
+        if let Some(e) = pass.failed[i] {
+            skipped = e;
+            continue;
+        }
+        let state = &states[i];
+        let start = Instant::now();
+        let result = run(i, state);
+        // A rate limit is binding even if a different song is selected now.
+        if matches!(result, Err(Issue::Http(429))) {
+            if let Ok(mut g) = state.lock() {
+                g.record(Some(Issue::Http(429)), Instant::now());
+            }
+            pass.failed.fill(Some(Issue::Http(429)));
+            return result;
+        }
+        if limited(states) {
+            pass.failed.fill(Some(Issue::Http(429)));
+            return Err(Issue::Http(429));
+        }
         if !(pass.active)() {
             return Err(Issue::Missing);
         }
-        let blocked = state
+        if pass.speculative {
+            return result;
+        }
+        let issue = result.as_ref().err().copied();
+        if let Some(e) = issue.filter(|e| e.transient()) {
+            pass.failed[i] = Some(e);
+        }
+        let real = state
             .lock()
-            .ok()
-            .and_then(|g| g.blocked(Instant::now()))
-            .or(pass.failed[i]);
-        let result = if let Some(e) = blocked {
-            Err(e)
-        } else {
-            let result = run(i, state);
-            // Do not penalize foreground playback for speculative network failures.
-            // A rate limit remains binding even if playback has since changed.
-            if pass.speculative && !matches!(result, Err(Issue::Http(429))) {
-                return result;
+            .is_ok_and(|mut g| g.observe(pass.request_started, issue, Instant::now()));
+        if real {
+            pass.sent = true;
+            if result.is_ok() || issue.is_some_and(Issue::transient) {
+                playback::public_mesh::gateway(i, result.is_ok(), start)
             }
-            if !(pass.active)() && !matches!(result, Err(Issue::Http(429))) {
-                return Err(Issue::Missing);
-            }
-            if let Err(e) = &result {
-                if e.transient() {
-                    pass.failed[i] = Some(*e);
-                }
+            if let Some(e) = issue {
                 sources::note(
                     if i == 0 {
                         "默认节点 1"
@@ -367,34 +653,340 @@ fn try_hosts(
                     &e.message(),
                 );
             }
-            if let Ok(mut g) = state.lock() {
-                g.record(result.as_ref().err().copied(), Instant::now());
-            }
-            result
-        };
+        }
         match result {
             Ok(v) => return Ok(v),
-            Err(Issue::Http(401)) => return Err(Issue::Restricted),
-            Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => return Err(e),
-            Err(e) if e != Issue::Missing => reason = e,
+            Err(Issue::Http(401 | 403)) => return Err(Issue::Restricted),
+            Err(e @ (Issue::Restricted | Issue::Storage)) => return Err(e),
+            Err(e) if e != Issue::Missing => {
+                if real {
+                    reason = e
+                } else {
+                    skipped = e
+                }
+            }
             _ => {}
         }
     }
-    Err(reason)
+    Err(if pass.attempted() { reason } else { skipped })
 }
 fn request_xinghai(
     client: &Client,
     pass: &mut GatewayPass,
     params: &[(&str, String)],
 ) -> Resolution {
-    try_hosts(&*GATEWAYS, pass, |i, state| {
-        resolve_on(client, XINGHAI_HOSTS[i], params, state)
-    })
+    let states = &**GATEWAYS;
+    let active = pass.active;
+    let speculative = pass.speculative;
+    pass.sent = false;
+    pass.request_started = Instant::now();
+    pass.freeze(states)?;
+    let warm = !speculative && pass.failed.iter().all(Option::is_none);
+    let mut tickets = [None, None];
+    let started = Instant::now();
+    let first = if warm {
+        Some(warm_order(
+            states,
+            preferred(states),
+            active,
+            &mut tickets,
+            |i| begin_token(client, i),
+        )?)
+    } else {
+        None
+    };
+    let run = |i: usize, state: &Mutex<Gateway>| {
+        let start = if first == Some(i) {
+            started
+        } else {
+            Instant::now()
+        };
+        let result = resolve_on(client, i, params, active, &mut tickets);
+        if result.is_ok() && !speculative && active() {
+            if let Ok(mut g) = state.lock() {
+                g.last_success = Some((start.elapsed(), Instant::now()));
+            }
+        }
+        result
+    };
+    match first {
+        Some(i) => try_in_order(states, pass, i, run),
+        None => try_hosts(states, pass, run),
+    }
 }
 
 #[cfg(test)]
 mod gateway_tests {
     use super::*;
+    fn ready() -> Ticket {
+        Ticket {
+            cached: true,
+            value: Arc::new(OnceLock::from(Ok("test".into()))),
+        }
+    }
+    fn hosts() -> Gateways {
+        Arc::new(std::array::from_fn(|_| Mutex::new(Gateway::default())))
+    }
+    #[test]
+    fn cooling_host_cannot_rejoin_mid_lookup_in_either_order() {
+        for first in [0, 1] {
+            let states = hosts();
+            let other = 1 - first;
+            let t = Instant::now();
+            states[other].lock().unwrap().cooldown =
+                Some((Issue::ConnectTimeout, t + Duration::from_secs(1)));
+            let mut pass = GatewayPass::new(&|| true);
+            let result = try_in_order(&*states, &mut pass, first, |i, _| {
+                assert_eq!(i, first);
+                // Simulate the other host's cooldown expiring while the
+                // connection above was pending, without sleeping for seconds.
+                states[other].lock().unwrap().cooldown = None;
+                Err(Issue::Timeout)
+            });
+            assert_eq!(result.unwrap_err(), Issue::Timeout);
+            assert!(pass.attempted());
+            let next = try_in_order(&*states, &mut pass, other, |_, _| {
+                panic!("same playback retried")
+            });
+            assert!(next.is_err());
+            assert!(!pass.attempted());
+            let out = try_in_order(&*states, &mut GatewayPass::new(&|| true), other, |i, _| {
+                assert_eq!(i, other);
+                Err(Issue::Restricted)
+            });
+            assert_eq!(out.unwrap_err(), Issue::Restricted);
+        }
+    }
+
+    #[test]
+    fn both_paused_do_not_create_failure_samples_or_override_live_misses() {
+        let states = hosts();
+        let now = Instant::now();
+        for s in states.iter() {
+            let mut g = s.lock().unwrap();
+            g.record(Some(Issue::ConnectTimeout), now);
+            g.record(Some(Issue::ConnectTimeout), now);
+        }
+        let mut pass = GatewayPass::new(&|| true);
+        for _ in 0..2 {
+            let r = try_hosts(&*states, &mut pass, |_, _| panic!("paused"));
+            assert_eq!(r.unwrap_err(), Issue::ConnectTimeout);
+            assert!(!pass.attempted());
+            states[0].lock().unwrap().reachable(Instant::now());
+        }
+        let mut next = GatewayPass::new(&|| true);
+        let r = try_hosts(&*states, &mut next, |i, _| {
+            assert_eq!(i, 0);
+            Err(Issue::Missing)
+        });
+        assert_eq!(r.unwrap_err(), Issue::Missing);
+        assert!(next.attempted());
+        assert_eq!(states[1].lock().unwrap().failures, 2);
+    }
+
+    #[test]
+    fn progressive_delays_are_bounded_and_reset_on_recovery() {
+        let mut g = Gateway::default();
+        let mut now = Instant::now();
+        g.record(Some(Issue::ConnectTimeout), now);
+        assert!(g.blocked(now).is_none());
+        for seconds in [20, 40, 80, 120, 120, 120] {
+            now += Duration::from_secs(1);
+            g.record(Some(Issue::ConnectTimeout), now);
+            let until = now + Duration::from_secs(seconds);
+            assert_eq!(g.cooldown, Some((Issue::ConnectTimeout, until)));
+            g.record(Some(Issue::Reset), now + Duration::from_secs(1));
+            assert_eq!(g.cooldown, Some((Issue::ConnectTimeout, until)));
+            assert_eq!(g.blocked(until), None);
+            now = until;
+        }
+        g.record(None, now);
+        g.record(Some(Issue::Connect), now);
+        assert_eq!(g.failures, 1);
+        assert_eq!(g.blocked(now), None);
+        g.record(Some(Issue::Connect), now);
+        now += Duration::from_secs(20) + FAILURE_WINDOW;
+        g.record(Some(Issue::Connect), now);
+        assert!(g.blocked(now).is_none());
+        assert_eq!(g.failures, 1);
+        g.reachable(now);
+        assert_eq!(g.failures, 0);
+    }
+
+    #[test]
+    fn overlap_and_old_failures_do_not_undo_success_or_double_count() {
+        let mut g = Gateway::default();
+        let start = Instant::now();
+        let first = start + Duration::from_millis(5);
+        let late = first + Duration::from_millis(5);
+        assert!(g.observe(start, Some(Issue::Connect), first));
+        assert!(!g.observe(start, Some(Issue::Connect), late));
+        assert_eq!(g.failures, 1);
+        assert!(g.observe(first, None, late));
+        assert!(!g.observe(start, Some(Issue::Timeout), late));
+        assert_eq!(g.failures, 0);
+        assert!(g.blocked(late).is_none());
+    }
+
+    #[test]
+    fn concurrent_rate_limit_stops_fallback_and_cancelled_429_still_counts() {
+        let states = hosts();
+        let mut pass = GatewayPass::new(&|| true);
+        let r = try_in_order(&*states, &mut pass, 0, |i, _| {
+            assert_eq!(i, 0);
+            states[1]
+                .lock()
+                .unwrap()
+                .record(Some(Issue::Http(429)), Instant::now());
+            Err(Issue::Timeout)
+        });
+        assert_eq!(r.unwrap_err(), Issue::Http(429));
+        assert_eq!(states[0].lock().unwrap().failures, 0);
+        let states = hosts();
+        let active = std::cell::Cell::new(true);
+        let check = || active.get();
+        let mut pass = GatewayPass::new(&check);
+        let r = try_in_order(&*states, &mut pass, 1, |_, _| {
+            active.set(false);
+            Err(Issue::Http(429))
+        });
+        assert_eq!(r.unwrap_err(), Issue::Http(429));
+        assert!(limited(&*states));
+        assert!(!pass.attempted());
+    }
+
+    #[test]
+    fn diagnostics_distinguish_connection_from_response_without_url() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            Issue::body(Error::from(ErrorKind::TimedOut)),
+            Issue::Timeout
+        );
+        assert_eq!(
+            Issue::body(Error::from(ErrorKind::ConnectionReset)),
+            Issue::Reset
+        );
+        assert!(Issue::ConnectTimeout.transient());
+        assert_ne!(Issue::ConnectTimeout.message(), Issue::Timeout.message());
+        let hidden = "https://hidden.invalid/?private=test";
+        assert!(!Issue::body(Error::other(hidden)).message().contains(hidden));
+    }
+
+    #[test]
+    fn ready_session_avoids_the_other_host_and_obeys_recent_latency() {
+        let states = hosts();
+        let now = Instant::now();
+        states[0].lock().unwrap().last_success = Some((Duration::from_millis(1800), now));
+        states[1].lock().unwrap().last_success = Some((Duration::from_millis(350), now));
+        assert_eq!(recent_host(&*states, now), Some(1));
+        assert_eq!(recent_host(&*states, now + Duration::from_secs(181)), None);
+        let first = warm_order(&*states, 1, &|| true, &mut [None, None], |i| {
+            assert_eq!(i, 1);
+            ready()
+        });
+        assert_eq!(first, Ok(1));
+    }
+
+    #[test]
+    fn delayed_second_session_and_late_rate_limit_cover_both_orders() {
+        let states = hosts();
+        let mut pending = [None, None];
+        let at = Instant::now();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wait = Mutex::new(Some(rx));
+        let first = warm_order(&*states, 0, &|| true, &mut pending, |i| {
+            if i == 1 {
+                assert!(at.elapsed() >= STAGGER);
+                return ready();
+            }
+            let rx = wait.lock().unwrap().take().unwrap();
+            prepare_token(&states, i, move |_| {
+                let _ = rx.recv_timeout(Duration::from_secs(4));
+                Err(Issue::Http(429))
+            })
+        });
+        assert_eq!(first, Ok(1));
+        tx.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while !limited(&*states) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(POLL);
+        }
+        for i in [0, 1] {
+            let out = try_in_order(
+                &*states,
+                &mut GatewayPass::new(&|| true),
+                i,
+                |_, _| panic!(),
+            );
+            assert_eq!(out.unwrap_err(), Issue::Http(429));
+        }
+    }
+
+    #[test]
+    fn simultaneous_cold_requests_join_and_cancelled_callers_stop() {
+        let states = hosts();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let a = prepare_token(&states, 0, move |_| {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+            Ok("test".into())
+        });
+        let b = prepare_token(&states, 0, |_| panic!("duplicate refresh"));
+        assert!(Arc::ptr_eq(&a.value, &b.value));
+        let live = std::cell::Cell::new(true);
+        let result = warm_order(&*states, 0, &|| live.get(), &mut [None, None], |i| {
+            assert_eq!(i, 0);
+            live.set(false);
+            prepare_token(&states, i, |_| panic!("duplicate refresh"))
+        });
+        assert_eq!(result, Err(Issue::Missing));
+        tx.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while b.value.get().is_none() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(POLL);
+        }
+        assert!(matches!(b.value.get(), Some(Ok(_))));
+    }
+
+    #[test]
+    fn slow_sessions_are_not_cut_off_by_stagger_and_denials_stop() {
+        let states = hosts();
+        let mut pending = [None, None];
+        let a = Refresh::default();
+        let first = warm_order(&*states, 0, &|| true, &mut pending, |i| {
+            if i == 1 {
+                a.set(Ok("ready".into())).unwrap();
+            }
+            Ticket {
+                cached: false,
+                value: if i == 0 {
+                    a.clone()
+                } else {
+                    Refresh::default()
+                },
+            }
+        });
+        assert_eq!(first, Ok(0));
+        for err in [Issue::Http(401), Issue::Restricted, Issue::Http(429)] {
+            let result = warm_order(&*states, 0, &|| true, &mut [None, None], |i| {
+                assert_eq!(i, 0);
+                Ticket {
+                    cached: false,
+                    value: Arc::new(OnceLock::from(Err(err))),
+                }
+            });
+            assert_eq!(
+                result,
+                Err(if err == Issue::Http(429) {
+                    err
+                } else {
+                    Issue::Restricted
+                })
+            );
+        }
+    }
+
     #[test]
     fn distinct_installations_reuse_local_id() {
         let dir = std::env::temp_dir().join(format!(
@@ -546,7 +1138,7 @@ mod gateway_tests {
         let t = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0; 512];
-            stream.read(&mut buf).unwrap();
+            assert!(stream.read(&mut buf).unwrap() > 0);
             std::thread::sleep(Duration::from_millis(6100));
             write!(
                 stream,
@@ -620,11 +1212,11 @@ fn resolve_kuwo_anti(client: &Client, rid: &str) -> Resolution {
 mod playback;
 #[cfg(test)]
 pub use playback::fetch_audio_file;
-pub(crate) use playback::resolve_url_for_song;
-pub(crate) use playback::{fetch_with_library, libraries, prewarm, sources};
+pub(crate) use playback::online_download;
+pub(crate) use playback::{fetch_with_library, libraries, peer, prewarm, sources, stream};
 
 pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
-    if song.platform == Platform::Local {
+    if matches!(song.platform, Platform::Local | Platform::Open) {
         return None;
     }
     let path = storage::cached_cover_path(song);
@@ -652,7 +1244,7 @@ pub fn fetch_cover_bytes(song: &Song) -> Option<(Vec<u8>, PathBuf)> {
 pub fn fetch_lyrics(song: &Song) -> Vec<LyricLine> {
     let client = http_client(8);
     match song.platform {
-        Platform::Local => Vec::new(),
+        Platform::Local | Platform::Open => Vec::new(),
         Platform::Kuwo => fetch_kuwo_lyrics(&client, &song.id),
         Platform::QQ => fetch_qq_lyrics(&client, &song.id),
         Platform::Netease => fetch_netease_lyrics(&client, &song.id),

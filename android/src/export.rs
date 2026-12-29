@@ -32,13 +32,19 @@ pub fn run(arg: &Value) -> Result<Value, String> {
     {
         return Err("临时文件不可用".into());
     }
-    if song.platform != Platform::Local {
+    if let Some(id) = song
+        .id
+        .strip_prefix("peer://")
+        .filter(|_| song.platform == Platform::Local)
+    {
+        fs::write(src, resolver::peer::export(id)?).map_err(|_| "无法读取共享副本")?;
+    } else if song.platform != Platform::Local {
         let q = match kbps {
             0 => Quality::Flac,
             128 => Quality::Q128k,
             _ => Quality::Q320k,
         };
-        resolver::download_source(&song, q, src).map_err(|_| "下载失败，请检查网络或音源")?;
+        resolver::download_source(&song, q, src)?;
     }
     if kbps == 0 {
         let mut header = [0; 4];
@@ -69,6 +75,80 @@ fn probe(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>,
         .map(|p| p.format)
         .map_err(|_| "无法识别音频格式".into())
 }
+
+// Shine 0.1.6 uses a zero reservoir, limits each MPEG-1 stereo granule/channel
+// to one quarter of a frame's payload, then fills spare space with 1s. If the
+// last channel is silent, its zero-length data can start exactly at EOF, which
+// some decoders reject. Move one whole stuffing byte to ancillary data. Never
+// touch spectral data, change frame size, or apply this to imported files.
+fn move_stuffing(frame: &mut [u8]) {
+    if frame[4] != 0 || frame[5] & 0x80 != 0 {
+        return;
+    }
+    let (header, payload) = frame.split_at_mut(36);
+    // The MPEG-1 stereo side information begins with 20 bits of overhead.
+    // Four channel records of 59 bits each start with a 12-bit part2_3_length.
+    let fields = [0, 1, 2, 3].map(|i| 32 + 20 + 59 * i);
+    let lengths = fields.map(|offset| {
+        (offset..offset + 12).fold(0usize, |acc, bit| {
+            (acc << 1) + ((header[bit / 8] >> (7 - bit % 8)) & 1) as usize
+        })
+    });
+    if lengths[3] != 0 || lengths.iter().sum::<usize>() != payload.len() * 8 {
+        return;
+    }
+    let mut end = 0;
+    for (offset, len) in fields.into_iter().zip(lengths) {
+        end += len;
+        // Even with an unaligned end, this entire octet lies beyond the
+        // encoder's maximum data budget for the channel.
+        if len < payload.len() * 2 + 15 || payload[end / 8 - 1] != 0xff {
+            continue;
+        }
+        let n = len - 8;
+        for i in 0..12 {
+            let bit = offset + i;
+            let mask = 0x80u8 >> (bit % 8);
+            let byte = &mut header[bit / 8];
+            *byte = (*byte & !mask) | if (n >> (11 - i)) & 1 == 1 { mask } else { 0 };
+        }
+        payload[end / 8 - 1..].rotate_left(1);
+        break;
+    }
+}
+
+// Shine returns word-aligned fragments, not necessarily whole frames. Keep a
+// single pending MPEG-1 stereo frame so the last empty granule of a silent
+// frame is never addressed exactly one byte beyond the payload by a decoder.
+fn write_frames(
+    writer: &mut impl Write,
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    rate: u64,
+    kbps: u32,
+) -> Result<(), String> {
+    pending.extend_from_slice(bytes);
+    while pending.len() >= 4 {
+        if pending[..2] != [0xff, 0xfb] || pending[3] >> 6 != 0 || rate == 0 {
+            return Err("MP3 帧头不完整".into());
+        }
+        let length = (144000 * kbps as u64 / rate) as usize + ((pending[2] >> 1) & 1) as usize;
+        if length < 36 {
+            return Err("MP3 帧长度错误".into());
+        }
+        if pending.len() < length {
+            break;
+        }
+        let frame = &mut pending[..length];
+        move_stuffing(frame);
+        writer
+            .write_all(frame)
+            .map_err(|_| "保存失败，请检查空间")?;
+        pending.drain(..length);
+    }
+    Ok(())
+}
+
 fn encode(src: &Path, dst: &Path, kbps: u32) -> Result<(), String> {
     let mut media = probe(src)?;
     let track = media.default_track().ok_or("没有音轨")?;
@@ -78,6 +158,7 @@ fn encode(src: &Path, dst: &Path, kbps: u32) -> Result<(), String> {
         .map_err(|_| "不支持的音频编码")?;
     let disk = |_: std::io::Error| "保存失败，请检查空间";
     let mut writer = BufWriter::new(File::create(dst).map_err(disk)?);
+    let mut pending = Vec::with_capacity(3072);
     let mut encoder: Option<Mp3Encoder> = None;
     let mut source_rate = 0;
     let mut out_rate = 0;
@@ -117,7 +198,7 @@ fn encode(src: &Path, dst: &Path, kbps: u32) -> Result<(), String> {
             encoder = Some(Mp3Encoder::new(config).map_err(|_| "MP3 编码器初始化失败")?);
         }
         // Exact whole-byte frame sizes can round just below the integer in Shine.
-        if (144000 * kbps as u64) % out_rate == 0 {
+        if (144000 * kbps as u64).is_multiple_of(out_rate) {
             let h = &mut encoder.as_mut().unwrap().shine_config().mpeg;
             h.whole_slots_per_frame = (144000 * kbps as u64 / out_rate) as i32;
             h.frac_slots_per_frame = 0.;
@@ -155,7 +236,7 @@ fn encode(src: &Path, dst: &Path, kbps: u32) -> Result<(), String> {
                 .encode_interleaved(&pcm)
                 .map_err(|_| "MP3 编码失败")?
             {
-                writer.write_all(&frame).map_err(disk)?;
+                write_frames(&mut writer, &mut pending, &frame, out_rate, kbps)?;
             }
         }
     }
@@ -163,10 +244,11 @@ fn encode(src: &Path, dst: &Path, kbps: u32) -> Result<(), String> {
         .ok_or("音频为空")?
         .finish()
         .map_err(|_| "MP3 封装失败")?;
-    writer
-        .write_all(&tail)
-        .and_then(|_| writer.flush())
-        .map_err(disk)?;
+    write_frames(&mut writer, &mut pending, &tail, out_rate, kbps)?;
+    if !pending.is_empty() && (pending.len() > 3 || pending.iter().any(|v| *v != 0)) {
+        return Err("MP3 尾帧不完整".into());
+    }
+    writer.flush().map_err(disk)?;
     Ok(())
 }
 
@@ -209,4 +291,88 @@ fn mp3_round_trip() {
     }
     fs::remove_file(path).unwrap();
     fs::remove_file(dest).unwrap();
+}
+
+#[test]
+fn stream_recognizes_encoded_mp3_prefix() {
+    let path =
+        std::env::temp_dir().join(format!("rust-music-mp3-header-{}.wav", std::process::id()));
+    let out = path.with_extension("mp3");
+    let n = 32000u32 * 2 * 6;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((n + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(32000u32.to_le_bytes());
+    wav.extend(64000u32.to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(n.to_le_bytes());
+    for i in 0..n / 2 {
+        wav.extend((((i % 89) as i16 - 44) * 100).to_le_bytes());
+    }
+    std::fs::write(&path, wav).unwrap();
+    encode(&path, &out, 128).unwrap();
+    let data = std::fs::read(&out).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(out).unwrap();
+    crate::resolver::stream::check_mp3_fixture(&data, 6);
+}
+
+#[test]
+fn digital_silence_keeps_valid_mp3_frames() {
+    let path = std::env::temp_dir().join(format!("rust-music-silent-{}.wav", std::process::id()));
+    let out = path.with_extension("mp3");
+    for (rate, kbps, mixed) in [
+        (32000u32, 128, false),
+        (44100, 192, false),
+        (48000, 320, false),
+        (32000, 128, true),
+        (44100, 320, true),
+    ] {
+        let n = rate * 2 * 6;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((n + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(n.to_le_bytes());
+        wav.resize(44 + n as usize, 0);
+        if mixed {
+            // One second of non-musical test signal between silent sections.
+            for i in rate..rate * 2 {
+                let at = 44 + 2 * i as usize;
+                wav[at..at + 2].copy_from_slice(&(((i % 89) as i16 - 44) * 100).to_le_bytes());
+            }
+        }
+        fs::write(&path, wav).unwrap();
+        encode(&path, &out, kbps).unwrap();
+        let mut mp3 = probe(&out).unwrap();
+        let params = &mp3.default_track().unwrap().codec_params;
+        let mut dec = symphonia::default::get_codecs()
+            .make(params, &Default::default())
+            .unwrap();
+        let mut count = 0;
+        let mut has_audio = false;
+        while let Ok(p) = mp3.next_packet() {
+            let buf = dec
+                .decode(&p)
+                .unwrap_or_else(|e| panic!("{rate} Hz, {kbps} kbps at {count}: {e:?}"));
+            count += buf.frames();
+            let mut pcm = SampleBuffer::<i16>::new(buf.frames() as u64, *buf.spec());
+            pcm.copy_interleaved_ref(buf);
+            has_audio |= pcm.samples().iter().any(|s| *s != 0);
+        }
+        assert!((count as u32).abs_diff(6 * rate) <= 1152);
+        assert_eq!(mixed, has_audio);
+        drop(mp3);
+        crate::resolver::stream::check_mp3_fixture(&fs::read(&out).unwrap(), 6);
+    }
+    fs::remove_file(path).unwrap();
+    fs::remove_file(out).unwrap();
 }

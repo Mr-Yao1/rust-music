@@ -8,7 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 enum AudioCmd {
-    PlayFile(PathBuf, f32),
+    PlayFile(PathBuf, f32, u64),
+    Early(u64, f32, u64),
     Pause,
     Resume,
     Stop,
@@ -54,12 +55,53 @@ impl AudioEngine {
                 let _ = volume;
                 let mut duration_secs = 0.0;
                 let mut ended_reported = false;
+                let mut live: Option<(u64, Arc<AtomicU64>)> = None;
+                let mut validating = false;
 
                 loop {
                     // Drain commands quickly without starving playback updates
                     loop {
                         match rx.try_recv() {
-                            Ok(AudioCmd::PlayFile(path, vol)) => {
+                            Ok(AudioCmd::Early(id, vol, secs)) => {
+                                let Some(reader) = crate::resolver::stream::open(id) else {
+                                    continue;
+                                };
+                                let Some(dec) = Progressive::new(reader, Duration::from_secs(secs))
+                                else {
+                                    continue;
+                                };
+                                let Ok(sk) = Sink::try_new(&handle) else {
+                                    continue;
+                                };
+                                if let Some(old) = sink.take() {
+                                    old.stop()
+                                }
+                                volume = vol.clamp(0., 1.);
+                                duration_secs = secs as f64;
+                                live = Some((id, dec.clock.clone()));
+                                validating = true;
+                                ended_reported = false;
+                                sk.set_volume(volume);
+                                sk.append(crate::eq::Equalizer::new(dec, control.clone()));
+                                sk.play();
+                                sink = Some(sk);
+                                if let Ok(mut s) = snap_bg.lock() {
+                                    *s = AudioSnapshot {
+                                        is_playing: true,
+                                        duration_secs,
+                                        ..Default::default()
+                                    }
+                                }
+                            }
+                            Ok(AudioCmd::PlayFile(path, vol, stream)) => {
+                                validating = false;
+                                if stream != 0
+                                    && live.as_ref().is_some_and(|(id, _)| *id == stream)
+                                    && sink.as_ref().is_some_and(|s| !s.empty())
+                                {
+                                    continue;
+                                }
+                                live = None;
                                 volume = vol.clamp(0.0, 1.0);
                                 ended_reported = false;
                                 if let Some(old) = sink.take() {
@@ -133,6 +175,8 @@ impl AudioEngine {
                                 }
                             }
                             Ok(AudioCmd::Stop) => {
+                                live = None;
+                                validating = false;
                                 if let Some(old) = sink.take() {
                                     old.stop();
                                 }
@@ -166,14 +210,17 @@ impl AudioEngine {
 
                     if let Some(sk) = &sink {
                         let empty = sk.empty();
-                        let pos = sk.get_pos().as_secs_f64();
+                        let pos = live.as_ref().map_or_else(
+                            || sk.get_pos().as_secs_f64(),
+                            |(_, clock)| clock.load(Ordering::Relaxed) as f64 / 1000.,
+                        );
                         let paused = sk.is_paused();
                         if let Ok(mut s) = snap_bg.lock() {
                             s.position_secs = pos;
                             s.duration_secs = duration_secs;
                             s.is_paused = paused;
                             s.is_playing = !empty && !paused;
-                            if empty && !ended_reported {
+                            if empty && !ended_reported && !validating {
                                 ended_reported = true;
                                 s.finished = true;
                                 s.is_playing = false;
@@ -189,8 +236,11 @@ impl AudioEngine {
         Self { eq, tx, snap }
     }
 
-    pub fn play_file(&self, path: PathBuf, volume: f32) {
-        let _ = self.tx.send(AudioCmd::PlayFile(path, volume));
+    pub fn early(&self, id: u64, vol: f32, secs: u64) {
+        let _ = self.tx.send(AudioCmd::Early(id, vol, secs));
+    }
+    pub fn play_file(&self, path: PathBuf, volume: f32, stream: u64) {
+        let _ = self.tx.send(AudioCmd::PlayFile(path, volume, stream));
     }
 
     pub fn pause(&self) {
@@ -220,6 +270,139 @@ impl AudioEngine {
     pub fn clear_finished(&self) {
         if let Ok(mut s) = self.snap.lock() {
             s.finished = false;
+        }
+    }
+}
+
+// The audio callback must never wait for the network or a file seek. Decode
+// into a small bounded queue, keeping playback time still during underruns.
+use std::sync::atomic::{AtomicU64, Ordering};
+struct Progressive {
+    rx: std::sync::mpsc::Receiver<(u64, Vec<f32>)>,
+    seek: Sender<(u64, Duration)>,
+    serial: u64,
+    rate: u32,
+    channels: u16,
+    duration: Duration,
+    block: std::vec::IntoIter<f32>,
+    clock: Arc<AtomicU64>,
+    played: u64,
+    silence: usize,
+}
+impl Progressive {
+    fn new(reader: crate::resolver::stream::Reader, duration: Duration) -> Option<Self> {
+        let mut dec = Decoder::new(BufReader::new(reader)).ok()?;
+        let rate = dec.sample_rate();
+        let channels = dec.channels();
+        let (tx, rx) = std::sync::mpsc::sync_channel(12);
+        let (seek, control) = channel::<(u64, Duration)>();
+        thread::Builder::new()
+            .name("stream-decode".into())
+            .spawn(move || {
+                let mut serial = 0;
+                loop {
+                    while let Ok((n, to)) = control.try_recv() {
+                        serial = n;
+                        if dec.try_seek(to).is_err() {
+                            return;
+                        }
+                    }
+                    let data: Vec<_> = dec
+                        .by_ref()
+                        .take(2048 * channels as usize)
+                        .map(|v| v as f32 / 32768.)
+                        .collect();
+                    if data.is_empty() || tx.send((serial, data)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            rx,
+            seek,
+            serial: 0,
+            rate,
+            channels,
+            duration,
+            block: vec![].into_iter(),
+            clock: Arc::new(AtomicU64::new(0)),
+            played: 0,
+            silence: 0,
+        })
+    }
+    fn tick(&self) {
+        self.clock.store(
+            self.played * 1000 / (self.rate as u64 * self.channels as u64),
+            Ordering::Relaxed,
+        )
+    }
+}
+impl Iterator for Progressive {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        loop {
+            if self.silence > 0 {
+                self.silence -= 1;
+                return Some(0.);
+            }
+            if let Some(v) = self.block.next() {
+                self.played += 1;
+                if self.played % 1024 == 0 {
+                    self.tick()
+                }
+                return Some(v);
+            }
+            match self.rx.try_recv() {
+                Ok((n, b)) if n == self.serial => self.block = b.into_iter(),
+                Ok(_) => continue,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.silence = 128 * self.channels as usize;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+impl Source for Progressive {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(self.duration)
+    }
+    fn try_seek(&mut self, to: Duration) -> Result<(), rodio::source::SeekError> {
+        let to = to.min(self.duration);
+        self.serial += 1;
+        self.block = vec![].into_iter();
+        self.played = (to.as_secs_f64() * f64::from(self.rate) * f64::from(self.channels)) as u64;
+        self.tick();
+        self.seek
+            .send((self.serial, to))
+            .map_err(|_| rodio::source::SeekError::NotSupported {
+                underlying_source: "stream",
+            })
+    }
+}
+
+#[test]
+fn progressive_decodes_and_seeks_without_output_device() {
+    let reader = crate::resolver::stream::silent_reader();
+    let mut src = Progressive::new(reader, Duration::from_secs(8)).unwrap();
+    assert_eq!((src.channels(), src.sample_rate()), (1, 8000));
+    src.try_seek(Duration::from_secs(2)).unwrap();
+    let start = std::time::Instant::now();
+    while src.clock.load(Ordering::Relaxed) < 2200 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(src.next(), Some(0.));
+        if src.silence > 0 {
+            thread::yield_now()
         }
     }
 }

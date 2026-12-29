@@ -86,8 +86,8 @@ pub fn download(tag: &str, progress: impl Fn(u8)) -> Result<Download, Failure> {
         if data.len() as u64 > LIMIT {
             return Err(Signature);
         }
-        if len != 0 {
-            let pct = ((data.len() as u64 * 99) / len).min(99) as u8;
+        if let Some(value) = (data.len() as u64 * 99).checked_div(len) {
+            let pct = value.min(99) as u8;
             if pct != last {
                 progress(pct);
                 last = pct;

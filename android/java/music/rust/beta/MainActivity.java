@@ -17,6 +17,7 @@ import java.util.*;
 import static music.rust.beta.Core.*;
 
 public class MainActivity extends Activity {
+ final PeerPanel devices=new PeerPanel(this);
  JSONObject state,pending;
  LinearLayout root,body;
  ScrollView scroll;
@@ -25,7 +26,7 @@ public class MainActivity extends Activity {
  SeekBar seek;
  Handler h=new Handler(Looper.getMainLooper());
  int ink,dim,paper,blue,tint,tab,revision,lastLine;
- boolean dark,full,drag,busy;
+ boolean dark,full,drag,busy,openCatalog,hasResults;
  String key="",name="",query="",status="";
  static final String[] MODES={"列表循环","单曲循环","随机播放"};
  static final String[] EQ={"关闭","低音增强","人声","摇滚","流行","古典","电子"};
@@ -72,20 +73,27 @@ public class MainActivity extends Activity {
  }
  public void onCreate(Bundle b){
   super.onCreate(b);Core.init(this);readVersion();
-  if(b!=null){try{pending=new JSONObject(b.getString("pending",""));}catch(JSONException ignored){}tab=b.getInt("tab");full=b.getBoolean("full");key=b.getString("key","");name=b.getString("name","");query=b.getString("query","");}
+  if(b!=null){try{pending=new JSONObject(b.getString("pending",""));}catch(JSONException ignored){}tab=b.getInt("tab");full=b.getBoolean("full");key=b.getString("key","");name=b.getString("name","");query=b.getString("query","");openCatalog=b.getBoolean("openCatalog");
+   if(b.getBoolean("hasResults")){
+    JSONArray results=call("list","search",0).optJSONArray("songs");
+    hasResults=results!=null&&results.length()>0;
+    if(hasResults)status=results.length()+" 首结果";
+   }
+  }
   render();
   if(Build.VERSION.SDK_INT>=33&&!getPreferences(0).getBoolean("asked",false)){
    getPreferences(0).edit().putBoolean("asked",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},9);
   }
  }
- protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);if(pending!=null)b.putString("pending",pending.toString());b.putInt("tab",tab);b.putBoolean("full",full);b.putString("key",key);b.putString("name",name);b.putString("query",query);}
- protected void onResume(){super.onResume();h.post(ticker);}
- protected void onPause(){h.removeCallbacks(ticker);super.onPause();}
+ protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);if(pending!=null)b.putString("pending",pending.toString());b.putInt("tab",tab);b.putBoolean("full",full);b.putString("key",key);b.putString("name",name);b.putString("query",query);b.putBoolean("openCatalog",openCatalog);b.putBoolean("hasResults",hasResults);}
+ protected void onResume(){super.onResume();devices.resume();h.post(ticker);}
+ protected void onPause(){h.removeCallbacks(ticker);devices.pause();super.onPause();}
  public void onBackPressed(){
   if(full)full=false;else if(!key.isEmpty())key="";else if(tab!=0)tab=0;else{super.onBackPressed();return;}render();
  }
  void open(String k,String n){key=k;name=n;render();}
  void render(){
+  sourceLabels.clear();
   state=call("state");revision=Playback.revision;
   dark=state.optBoolean("dark");ink=dark?0xfff3f5ff:0xff1c2335;dim=dark?0xffadb6ce:0xff616b80;
   paper=dark?0xff252b3b:0xedffffff;blue=dark?0xffafc5ff:0xff4e68b6;tint=dark?0xff363f57:0xffe9edfa;
@@ -94,7 +102,10 @@ public class MainActivity extends Activity {
    if(Build.VERSION.SDK_INT>=30){Insets x=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime()|WindowInsets.Type.displayCutout());v.setPadding(x.left,x.top,x.right,x.bottom);}
    return in;
   });
-  getWindow().getDecorView().setSystemUiVisibility(dark?0:8208);getWindow().setNavigationBarColor(dark?0xff121522:0xffd6dbea);
+  int lightFlags=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+  if(Build.VERSION.SDK_INT>=27)lightFlags|=View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+  getWindow().getDecorView().setSystemUiVisibility(dark?0:lightFlags);
+  getWindow().setNavigationBarColor(dark||Build.VERSION.SDK_INT<27?0xff121522:0xffd6dbea);
   if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
   scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);put(root,scroll,-1,0,1);
   body=box(true);body.setPadding(dp(16),dp(8),dp(16),dp(16));scroll.addView(body);
@@ -104,7 +115,7 @@ public class MainActivity extends Activity {
   heading(full?"正在播放":key.isEmpty()?tabs[tab]:name);
   if(full)player(s);
   else{
-   if(!key.isEmpty())songs(key);
+   if("devices".equals(key))devices.show(call("peer"));else if(!key.isEmpty())songs(key);
    else if(tab==0)library();else if(tab==1)search();else if(tab==2)songs("queue");else settings();
    if(s!=null)mini(s);
    LinearLayout nav=box(false);nav.setPadding(dp(12),dp(8),dp(12),dp(10));put(root,nav,-1,-2,0);
@@ -147,13 +158,18 @@ public class MainActivity extends Activity {
   if(a==null||a.length()==0){head("这里还没有歌曲");return;}
   append(k,a,0);
  }
+ String displayArtist(JSONObject song){
+  String artist=text(song,"artist");
+  return text(song,"platform").equals("Open")?(artist.isEmpty()?"公开":"公开 · "+artist):artist;
+ }
  void append(String k,JSONArray a,int from){
   int end=Math.min(a.length(),from+60);
   for(int i=from;i<end;i++){
    int idx=i;JSONObject s=a.optJSONObject(i);LinearLayout l=row();
    put(l,label(String.valueOf(i+1),13,blue,true),36,40,0);
-   put(l,pair(text(s,"title"),text(s,"artist")),0,-2,1);
-   put(l,label(time(s.optLong("duration_secs")*1000),12,dim,false),47,40,0);
+   put(l,pair(text(s,"title"),displayArtist(s)),0,-2,1);
+   long seconds=s.optLong("duration_secs");
+   put(l,label(seconds>0?time(seconds*1000):"--:--",12,dim,false),47,40,0);
    l.setOnClickListener(v->Playback.send(this,"play",k,idx));
    TextView menu=button("⋯",false,()->actions(s,k,idx));menu.setTextSize(20);menu.setContentDescription("更多操作");put(l,menu,40,40,0);
    l.setOnLongClickListener(v->{actions(s,k,idx);return true;});
@@ -164,15 +180,43 @@ public class MainActivity extends Activity {
   LinearLayout l=row();EditText e=new EditText(this);e.setText(query);e.setTextColor(ink);e.setTextSize(16);e.setHintTextColor(dim);e.setHint("歌曲、歌手");e.setSingleLine();e.setBackground(null);
   e.setImeOptions(EditorInfo.IME_ACTION_SEARCH);put(l,e,0,44,1);
   Runnable go=()->{
-   if(busy)return;query=e.getText().toString().trim();if(query.isEmpty())return;
+   if(busy)return;
+   String term=e.getText().toString().trim();
+   int filter=openCatalog?4:0;
+   query=term;hasResults=false;status="";
+   if(term.isEmpty()){render();return;}
    getSystemService(InputMethodManager.class).hideSoftInputFromWindow(e.getWindowToken(),0);
    busy=true;status="正在搜索…";render();
-   io.execute(()->{JSONObject r=call("search",query,0);runOnUiThread(()->{busy=false;status=r.optString("error",r.optInt("count")+" 首结果");if(!isDestroyed()&&tab==1&&!full)render();});});
+   io.execute(()->{
+    JSONObject r=call("search",term,filter);
+    runOnUiThread(()->{
+     if(isDestroyed())return;
+     busy=false;
+     int count=r.optInt("count");
+     hasResults=!r.has("error")&&count>0;
+     status=r.optString("error",count>0?count+" 首结果":"未找到歌曲，试试其他关键词");
+     if(tab==1&&!full)render();
+    });
+   });
   };
-  e.setOnEditorActionListener((v,a,b)->{go.run();return true;});put(l,button("搜索",true,go),68,40,0);
-
-
-  head(status.isEmpty()?"输入歌名或歌手，点击搜索":status);if(!busy&&!status.isEmpty())songs("search");
+  e.setOnEditorActionListener((v,a,b)->{go.run();return true;});e.setEnabled(!busy);
+  put(l,button(busy?"搜索中":"搜索",true,go),68,40,0);
+  LinearLayout scope=box(false);put(body,scope,-1,44,0);
+  for(int i=0;i<2;i++){
+   boolean open=i==1;
+   if(open)put(scope,new View(this),6,1,0);
+   TextView choice=button(open?"开放曲库":"综合搜索",openCatalog==open,()->{
+    if(!busy&&openCatalog!=open){openCatalog=open;go.run();}
+   });
+   choice.setSelected(openCatalog==open);choice.setEnabled(!busy);put(scope,choice,0,40,1);
+  }
+  if(openCatalog){
+   gap(8);
+   TextView info=label("独立音乐、历史录音与 Keynata Commons 的 CC0 生成器乐。试搜「钢琴」或 Waiting。",12,dim,false);
+   info.setSingleLine(false);put(body,info,-1,-2,0);
+  }
+  if(!status.isEmpty())head(status);else if(!openCatalog)head("输入歌名或歌手，点击搜索");
+  if(hasResults)songs("search");
  }
  void setting(String t,String op,String[] opts,int value){
   tile(t,opts[value],"选择",()->new AlertDialog.Builder(this).setTitle(t).setItems(opts,(d,i)->{
@@ -192,7 +236,7 @@ public class MainActivity extends Activity {
   abi=call("device_abi").optString("abi","");
  }
  private void refreshSettings(){
-  if(isDestroyed()||isFinishing()||full||tab!=3)return;
+  if(isDestroyed()||isFinishing()||full||tab!=3||!key.isEmpty())return;
   int y=scroll.getScrollY();render();ScrollView current=scroll;
   current.post(()->current.scrollTo(0,y));
  }
@@ -207,7 +251,7 @@ public class MainActivity extends Activity {
     boolean available=reply.optBoolean("available");
     updateStatus=reply.optString("error",reply.optString("message","检查失败，请重试"));
     refreshSettings();
-    if(tab!=3||full||!hasWindowFocus())return;
+    if(tab!=3||!key.isEmpty()||full||!hasWindowFocus())return;
     AlertDialog.Builder dialog=new AlertDialog.Builder(this)
       .setTitle(available?"发现新版本":reply.has("error")?"检查更新失败":"检查更新")
       .setMessage(updateStatus+(available?"\n将打开适合 "+abi+" 的 APK 下载链接，安装时需在系统中确认。":""));
@@ -250,11 +294,12 @@ public class MainActivity extends Activity {
  }
  void settings(){
   head("外观与歌词");
-  tile("深色主题","切换界面配色",state.optBoolean("dark")?"已开启":"已关闭",()->{call("dark");render();});
-  tile("歌词翻译","有译文时同时显示",state.optBoolean("translate")?"已开启":"已关闭",()->{call("translate");render();});
+  preferenceToggle("深色主题","切换界面配色",state.optBoolean("dark"),on->{call("dark");refreshSettings();});
+  preferenceToggle("歌词翻译","有译文时同时显示",state.optBoolean("translate"),on->{call("translate");refreshSettings();});
   head("播放");
   setting("播放音质","quality",new String[]{"标准 128 kbps","高品质 320 kbps","无损 FLAC"},state.optInt("quality"));
   setting("均衡器","preset",EQ,state.optInt("preset"));
+  tile("设备互联","公共 P2P 加速与私人共享","管理",()->open("devices","设备互联"));
   sourcePanel();
   tile("音源诊断","本次运行的连接及音频校验结果","查看",this::sourceLog);
   head("曲库连接（可选）");
@@ -280,26 +325,22 @@ public class MainActivity extends Activity {
  final HashSet<Integer> testingSources=new HashSet<>();
  final HashMap<Integer,TextView> sourceLabels=new HashMap<>();
  long sourceTick;
- void refreshSources(){
-  if(isDestroyed()||tab!=3||full)return;
-  int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));
- }
  void sourceEdit(int id,String action){
   JSONObject result=call("sources",obj("action",action,"i",id));
   if(result.has("error"))toast(result.optString("error"));
   else if(action.equals("forget"))toast("已清除成功记录，保留手动选择");
-  refreshSources();
+  refreshSettings();
  }
  void sourceProbe(int id){
   if(!testingSources.add(id))return;
-  refreshSources();
+  refreshSettings();
   io.execute(()->{
    JSONObject result=call("sources",obj("action","test","i",id));
    runOnUiThread(()->{
     testingSources.remove(id);
     if(isDestroyed())return;
     if(result.has("error"))toast(result.optString("error"));
-    refreshSources();
+    refreshSettings();
    });
   });
  }
@@ -314,18 +355,31 @@ public class MainActivity extends Activity {
   }
   dialog.show();
  }
+ void playbackToggle(JSONObject prefs,String key,String title,String detail){
+  preferenceToggle(title,detail,prefs.optBoolean(key),on->sourceEdit(0,key+(on?"_on":"_off")));
+ }
+ void preferenceToggle(String title,String detail,boolean enabled,java.util.function.Consumer<Boolean> update){
+  LinearLayout l=row();
+  put(l,pair(title,detail),0,-2,1);
+  Switch control=new Switch(this);
+  control.setContentDescription(title);
+  control.setChecked(enabled);
+  control.setOnCheckedChangeListener((v,on)->update.accept(on));
+  put(l,control,60,48,0);
+  l.setOnClickListener(v->control.toggle());
+ }
  void sourcePanel(){
   head("音源管理");
-  boolean warm=call("sources").optBoolean("warm",true);
-  LinearLayout warmRow=row();
-  put(warmRow,pair("预热下一首","提前查询默认音源，不下载音频"),0,56,1);
-  put(warmRow,button(warm?"已开启":"已关闭",warm,()->sourceEdit(0,warm?"warm_off":"warm_on")),80,40,0);
-  put(body,warmRow,-1,60,0);
-  TextView info=label("优先尝试单曲指定和上次成功的音源，再按列表顺序切换。公开目录按歌名或歌手查找公有领域及 CC0 录音。",12,dim,false);
+  JSONObject prefs=call("sources");
+  playbackToggle(prefs,"stream","流式播放","校验开头与时长后先播放");
+  playbackToggle(prefs,"smart","智能音源排序","参考近期速度和成功率");
+  playbackToggle(prefs,"community","社区音源统计","与私人设备交换测速汇总");
+  playbackToggle(prefs,"warm","预热下一首","提前查询默认音源的播放地址");
+  playbackToggle(prefs,"buffer","提前缓冲下一首","预取 256 KiB，消耗额外流量");
+  TextView info=label("优先尝试单曲指定和上次成功的音源，速度接近时沿用列表顺序。公开目录按歌名或歌手查找公有领域及 CC0 录音。",12,dim,false);
   info.setSingleLine(false);put(body,info,-1,-2,0);gap(8);
   JSONArray rows=call("sources").optJSONArray("rows");
   if(rows==null)return;
-  sourceLabels.clear();
   for(int n=0;n<rows.length();n++){
    JSONObject r=rows.optJSONObject(n);
    int id=r.optInt("id"),pos=n;
@@ -333,6 +387,8 @@ public class MainActivity extends Activity {
    String name=r.optString("name");
    LinearLayout l=row();
    LinearLayout meta=pair((n+1)+"  "+name,testingSources.contains(id)?"测试中…":r.optString("status"));
+   TextView sourceName=(TextView)meta.getChildAt(0);
+   sourceName.setSingleLine(false);sourceName.setMaxLines(2);sourceName.getLayoutParams().height=-2;
    sourceLabels.put(id,(TextView)meta.getChildAt(1));
    put(l,meta,0,-2,1);
    TextView toggleSource=button(enabled?"已开启":"已关闭",enabled,()->sourceEdit(id,enabled?"disable":"enable"));
@@ -376,7 +432,8 @@ public class MainActivity extends Activity {
  }
  void actions(JSONObject s,String k,int idx){
   ArrayList<String> options=new ArrayList<>(Arrays.asList("播放","下载 · "+Downloads.description(state)));
-  if(!text(s,"platform").equals("Local"))options.add("切换音源");
+  String platform=text(s,"platform");
+  if(!platform.equals("Local")&&!platform.equals("Open"))options.add("切换音源");
   if(k.equals("local"))options.add("从本地列表移除");
   new AlertDialog.Builder(this).setTitle(text(s,"title")).setItems(options.toArray(new String[0]),(d,i)->{
    if(i==0)Playback.send(this,"play",k,idx);else if(i==1)export(s);else if(options.get(i).equals("切换音源"))chooseSource(s,k,idx);else remove(k,idx);
@@ -412,7 +469,7 @@ public class MainActivity extends Activity {
   startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(65),11);
  }
  protected void onActivityResult(int code,int result,Intent data){
-  super.onActivityResult(code,result,data);if(code==12){selectedFolder(result,data);return;}if(code!=11||result!=RESULT_OK||data==null)return;
+  super.onActivityResult(code,result,data);if(code==PeerPanel.CHOOSE){if(result==RESULT_OK&&data!=null)devices.importFile(data.getData());return;}if(code==12){selectedFolder(result,data);return;}if(code!=11||result!=RESULT_OK||data==null)return;
   ArrayList<Uri> uris=new ArrayList<>();ClipData clip=data.getClipData();
   if(clip!=null)for(int i=0;i<clip.getItemCount();i++)uris.add(clip.getItemAt(i).getUri());else if(data.getData()!=null)uris.add(data.getData());
   toast("正在读取音频信息");
@@ -448,13 +505,13 @@ public class MainActivity extends Activity {
  void mini(JSONObject s){
   LinearLayout wrap=box(false);wrap.setPadding(dp(12),0,dp(12),0);put(root,wrap,-1,70,0);
   LinearLayout l=box(false);bg(l,paper,22);l.setPadding(dp(9),0,dp(5),0);put(wrap,l,-1,-1,0);image(l,50);
-  LinearLayout meta=pair("  "+text(s,"title"),"   "+text(s,"artist"));put(l,meta,0,-2,1);controls(l,44);
+  LinearLayout meta=pair("  "+text(s,"title"),"   "+displayArtist(s));put(l,meta,0,-2,1);controls(l,44);
   l.setOnClickListener(v->{full=true;render();});
  }
  void player(JSONObject s){
   int size=Math.max(136,Math.min(295,(int)(getResources().getConfiguration().screenHeightDp*.32)));
   image(body,size);gap(18);
-  LinearLayout l=box(false);put(body,l,-1,62,0);put(l,pair(text(s,"title"),text(s,"artist")),0,-2,1);
+  LinearLayout l=box(false);put(body,l,-1,62,0);put(l,pair(text(s,"title"),displayArtist(s)),0,-2,1);
   heart=button(state.optBoolean("fav")?"已收藏":"收藏",state.optBoolean("fav"),()->{call("heart");render();});put(l,heart,80,40,0);
   lyric=label("",16,blue,true);lyric.setSingleLine(false);lyric.setGravity(17);put(body,lyric,-1,82,0);
   seek=new SeekBar(this);put(body,seek,-1,38,0);seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
@@ -482,7 +539,8 @@ public class MainActivity extends Activity {
  void tick(){
   if(!Playback.failure.isEmpty()){toast(Playback.failure);Playback.failure="";}
   if(revision!=Playback.revision){int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));return;}
-  if(tab==3&&!full&&SystemClock.elapsedRealtime()-sourceTick>=1000){
+  devices.tick();
+  if(tab==3&&!full&&key.isEmpty()&&SystemClock.elapsedRealtime()-sourceTick>=1000){
    sourceTick=SystemClock.elapsedRealtime();
    JSONArray rows=call("sources").optJSONArray("rows");
    if(rows!=null)for(int n=0;n<rows.length();n++){
@@ -497,7 +555,7 @@ public class MainActivity extends Activity {
   if(!full)return;
   int ms=p==null?0:p.pos(),len=p==null?0:p.duration;
   if(!drag){seek.setMax(Math.max(1,len));seek.setProgress(ms);}
-  elapsed.setText(time(ms)+"    /    "+time(len));
+  elapsed.setText(time(ms)+"    /    "+(len>0?time(len):"--:--"));
   if(p==null||p.lines==null||p.lines.length()==0){lyric.setText(p==null?"点击播放":p.lines==null?"正在加载…":"暂无歌词");return;}
   int i=-1;while(i+1<p.lines.length()&&p.lines.optJSONObject(i+1).optLong("ms")<=ms)i++;
   if(i!=lastLine){lastLine=i;lyric.setText(line(p.lines.optJSONObject(Math.max(0,i))));}

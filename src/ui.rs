@@ -35,7 +35,10 @@ enum NavTab {
     Settings,
 }
 
+#[path = "peer_ui.rs"]
+mod peer_ui;
 enum BgMsg {
+    FileShare(Result<String, String>),
     SourceTest(usize, Result<(), String>),
     Library(usize, Result<(), String>),
     Local(u64, Vec<Song>),
@@ -167,6 +170,7 @@ pub struct MusicApp {
     current_song: Option<Song>,
     current_via: String,
     loading_audio: bool,
+    pending_stream: Option<(u64, u64)>,
     upcoming: resolver::prewarm::Next,
     play_seq: u64,
 
@@ -205,7 +209,8 @@ pub struct MusicApp {
     lyrics_win: NativeLyricsWindow,
     chrome_dark_synced: Option<bool>,
     lazy_fonts: LazyFonts,
-    appearance_open: bool,
+    settings_page: usize,
+    devices: peer_ui::Panel,
     brand_logo: TextureHandle,
     surface: crate::appearance::Surface,
     font_input: String,
@@ -319,6 +324,7 @@ impl MusicApp {
             current_song: None,
             current_via: String::new(),
             loading_audio: false,
+            pending_stream: None,
             upcoming: Default::default(),
             play_seq: 0,
             cover_tex: None,
@@ -352,7 +358,8 @@ impl MusicApp {
             lyrics_win: NativeLyricsWindow::new(),
             chrome_dark_synced: None,
             lazy_fonts,
-            appearance_open: false,
+            settings_page: 0,
+            devices: peer_ui::Panel::new(),
             brand_logo: {
                 let (_, pixels) = crate::tray_hotkey::build_r_icon_rgba(64);
                 cc.egui_ctx.load_texture(
@@ -508,6 +515,7 @@ impl MusicApp {
         let seq = self.search_seq;
         let filter = self.search_filter;
         self.searching = true;
+        self.search_results.clear();
         self.last_query = q.clone();
         self.error_msg = None;
         self.status_msg = match lang {
@@ -593,6 +601,8 @@ impl MusicApp {
             .collect();
         let song_a = song.clone();
         let generation = resolver::sources::begin();
+        self.audio.stop();
+        self.pending_stream = Some((generation, 0));
         thread::spawn(move || {
             match resolver::fetch_with_library(&song_a, quality, &locals, generation) {
                 Ok((path, via)) => {
@@ -671,6 +681,14 @@ impl MusicApp {
         self.play_index(prev, ctx);
     }
 
+    fn stop_playback(&mut self) {
+        self.play_seq += 1;
+        self.pending_stream = None;
+        self.loading_audio = false;
+        resolver::sources::begin();
+        resolver::prewarm::cancel();
+        self.audio.stop();
+    }
     fn toggle_play_pause(&mut self, ctx: &egui::Context) {
         let snap = self.audio.snapshot();
         if snap.is_playing {
@@ -747,6 +765,7 @@ impl MusicApp {
         let lang = self.lang();
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::FileShare(result) => self.devices.finish(result),
                 BgMsg::SourceTest(i, result) => {
                     self.source_testing[i] = false;
                     if let Err(e) = result {
@@ -846,38 +865,31 @@ impl MusicApp {
                             self.lazy_fonts.ensure_for_text(ctx, &s.album);
                         }
                         self.search_results = results;
-                        let s1 = self
-                            .search_results
-                            .iter()
-                            .filter(|s| s.platform == Platform::Kuwo)
-                            .count();
-                        let s2 = self
-                            .search_results
-                            .iter()
-                            .filter(|s| s.platform == Platform::QQ)
-                            .count();
-                        let s3 = self
-                            .search_results
-                            .iter()
-                            .filter(|s| s.platform == Platform::Netease)
-                            .count();
+                        let total = self.search_results.len();
+                        let counts = [
+                            (Platform::Kuwo, SearchFilter::Kuwo),
+                            (Platform::QQ, SearchFilter::QQ),
+                            (Platform::Netease, SearchFilter::Netease),
+                            (Platform::Open, SearchFilter::Open),
+                        ]
+                        .into_iter()
+                        .filter_map(|(platform, filter)| {
+                            let n = self
+                                .search_results
+                                .iter()
+                                .filter(|s| s.platform == platform)
+                                .count();
+                            (n > 0).then(|| format!("{} {n}", filter.label(lang)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                         self.status_msg = match lang {
-                            Lang::Zh => format!(
-                                "「{}」· 共 {} 首（源一 {} · 源二 {} · 源三 {}）",
-                                self.last_query,
-                                self.search_results.len(),
-                                s1,
-                                s2,
-                                s3
-                            ),
-                            Lang::En => format!(
-                                "\"{}\" · {} tracks (S1 {} · S2 {} · S3 {})",
-                                self.last_query,
-                                self.search_results.len(),
-                                s1,
-                                s2,
-                                s3
-                            ),
+                            Lang::Zh => {
+                                format!("「{}」· 共 {total} 首（{counts}）", self.last_query)
+                            }
+                            Lang::En => {
+                                format!("\"{}\" · {total} tracks ({counts})", self.last_query)
+                            }
                         };
                     }
                 }
@@ -899,7 +911,11 @@ impl MusicApp {
                                 format!("Playing  {} - {}  [{}]", song.title, song.artist, via)
                             }
                         };
-                        self.audio.play_file(path, self.saved.settings.volume);
+                        let id = self
+                            .pending_stream
+                            .take()
+                            .map_or(0, |(g, _)| resolver::stream::id(g));
+                        self.audio.play_file(path, self.saved.settings.volume, id);
                         self.cache_bytes = storage::maintain_cache(
                             self.saved.settings.cache_gb,
                             self.current_song.as_ref(),
@@ -916,6 +932,8 @@ impl MusicApp {
                 BgMsg::AudioError { req_id, error } => {
                     if req_id == self.play_seq {
                         self.loading_audio = false;
+                        self.audio.stop();
+                        self.pending_stream = None;
                         self.current_via = t(lang, "解析失败", "Failed").to_string();
                         self.error_msg = Some(error.clone());
                         self.status_msg = error;
@@ -1148,7 +1166,7 @@ impl MusicApp {
                 SmtcEvent::Toggle => self.toggle_play_pause(ctx),
                 SmtcEvent::Next => self.play_next(true, ctx),
                 SmtcEvent::Prev => self.play_prev(ctx),
-                SmtcEvent::Stop => self.audio.stop(),
+                SmtcEvent::Stop => self.stop_playback(),
                 SmtcEvent::SeekBy(delta) => {
                     let snap = self.audio.snapshot();
                     let target = (snap.position_secs + delta).max(0.0);
@@ -1346,14 +1364,22 @@ impl MusicApp {
                         .color(pal.accent.linear_multiply(0.45)),
                 );
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new(t(lang, "这里暂时没有歌曲", "No tracks here yet"))
-                        .size(16.0)
-                        .strong()
-                        .color(pal.text),
-                );
+                let title = match self.nav {
+                    NavTab::Search if self.searching => t(lang, "正在搜索…", "Searching…"),
+                    NavTab::Search if !self.last_query.is_empty() => {
+                        t(lang, "未找到歌曲", "No matching tracks")
+                    }
+                    _ => t(lang, "这里暂时没有歌曲", "No tracks here yet"),
+                };
+                ui.label(RichText::new(title).size(16.0).strong().color(pal.text));
                 ui.add_space(4.0);
                 let hint = match self.nav {
+                    NavTab::Search if self.searching => "",
+                    NavTab::Search if self.search_filter == SearchFilter::Open => t(
+                        lang,
+                        "试搜「钢琴」、Sunrise 或 Waiting",
+                        "Try keynata, Sunrise or Waiting",
+                    ),
                     NavTab::Cache => t(
                         lang,
                         "播放过的歌曲会自动缓存在这里",
@@ -1437,7 +1463,7 @@ impl MusicApp {
                                     }
                                 }
 
-                                badge(ui, song.platform);
+                                badge(ui, song.platform, lang);
                                 ui.add_space(6.0);
 
                                 let avail = (ui.available_width() - 160.0).max(120.0);
@@ -1530,7 +1556,7 @@ impl MusicApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if song.platform != Platform::Local {
+                        if !matches!(song.platform, Platform::Local | Platform::Open) {
                             ui.menu_button(t(lang, "切换音源", "Switch source"), |ui| {
                                 let rows = resolver::sources::rows(Some(song));
                                 let mut choice = None;
@@ -1548,17 +1574,13 @@ impl MusicApp {
                                     if !r.connected || !r.enabled {
                                         continue;
                                     }
-                                    let mut name = if r.id == 0 {
-                                        t(lang, "默认在线解析", "Online").to_string()
-                                    } else {
-                                        r.name.to_string()
-                                    };
+                                    let mut name = source_label(lang, &r).to_owned();
                                     if r.last {
                                         name.push_str(t(lang, " · 上次成功", " · Last used"))
                                     }
                                     if ui
                                         .selectable_label(r.selected, name)
-                                        .on_hover_text(&r.status)
+                                        .on_hover_text(source_status(lang, &r.status))
                                         .clicked()
                                     {
                                         choice = Some(Some(r.id))
@@ -1578,9 +1600,13 @@ impl MusicApp {
                                     ui.close_menu();
                                 }
                             });
+                        }
+                        if song.platform != Platform::Local || song.id.starts_with("peer://") {
                             let active = self.downloads.contains(&song.unique_key());
                             let caption = if active {
                                 t(lang, "已加入下载队列", "Already queued").to_owned()
+                            } else if song.id.starts_with("peer://") {
+                                t(lang, "下载共享原文件", "Save shared original").to_owned()
                             } else {
                                 format!(
                                     "{}    ·    {}",
@@ -2237,7 +2263,7 @@ impl MusicApp {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() - 160.0).max(0.0) * 0.5);
-                    badge(ui, song.platform);
+                    badge(ui, song.platform, lang);
                     ui.label(RichText::new(&self.current_via).size(12.0).color(pal.dim));
                 });
                 ui.add_space(14.0);
@@ -2370,7 +2396,7 @@ impl MusicApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if pill_button(ui, pal, t(lang, "清空缓存", "Clear Cache"), false).clicked()
                     {
-                        self.audio.stop();
+                        self.stop_playback();
                         storage::clear_audio_cache();
                         self.cache_bytes = storage::cache_total_bytes();
                         self.cover_tex = None;
@@ -2635,7 +2661,7 @@ impl MusicApp {
     fn update_banner(&mut self, ui: &mut egui::Ui, pal: Pal) {
         if !self.update_notice
             || !self.saved.settings.auto_update_check
-            || (self.nav == NavTab::Settings && !self.appearance_open)
+            || (self.nav == NavTab::Settings && self.settings_page == 0)
         {
             return;
         }
@@ -2652,7 +2678,7 @@ impl MusicApp {
                     if pill_button(ui, pal, t(lang, "查看更新", "View update"), true).clicked()
                     {
                         self.nav = NavTab::Settings;
-                        self.appearance_open = false;
+                        self.settings_page = 0;
                         self.update_notice = false;
                     }
                     if pill_button(ui, pal, t(lang, "稍后", "Later"), false).clicked() {
@@ -2666,6 +2692,60 @@ impl MusicApp {
     fn library_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
         let lang = self.lang();
         section(ui, pal, t(lang, "音源管理", "Audio sources"));
+        let (mut stream, mut buffer, mut smart) = resolver::sources::options();
+        for (label, detail, on, off, value) in [
+            (
+                t(lang, "流式播放", "Stream playback"),
+                t(
+                    lang,
+                    "识别格式和时长后先播放，完整校验后写入缓存",
+                    "Start after checking the header and duration, cache after validation",
+                ),
+                "stream_on",
+                "stream_off",
+                &mut stream,
+            ),
+            (
+                t(lang, "智能音源排序", "Adaptive source order"),
+                t(
+                    lang,
+                    "参考近期速度与成功率，保留单曲首选",
+                    "Use timing and success rates while respecting track choices",
+                ),
+                "smart_on",
+                "smart_off",
+                &mut smart,
+            ),
+        ] {
+            if toggle_row(ui, pal, label, detail, value) {
+                if let Err(e) = resolver::sources::change(0, if *value { on } else { off }) {
+                    self.error_msg = Some(e)
+                }
+            }
+        }
+        let mut community = resolver::sources::sharing();
+        if toggle_row(
+            ui,
+            pal,
+            t(lang, "社区音源统计", "Community health"),
+            t(
+                lang,
+                "与已配对设备交换测速汇总。公共 P2P 加速在「设备互联」中单独设置",
+                "Paired peers only. Control public P2P separately in Devices.",
+            ),
+            &mut community,
+        ) {
+            if let Err(e) = resolver::sources::change(
+                0,
+                if community {
+                    "community_on"
+                } else {
+                    "community_off"
+                },
+            ) {
+                self.error_msg = Some(e)
+            }
+        }
         let mut warm = resolver::sources::warming();
         if toggle_row(
             ui,
@@ -2673,8 +2753,8 @@ impl MusicApp {
             t(lang, "预热下一首", "Prepare next track"),
             t(
                 lang,
-                "提前查询默认音源的播放地址，不下载音频",
-                "Look up the next track on the default source without downloading audio",
+                "提前查询默认音源的播放地址",
+                "Look up the next track on the default source",
             ),
             &mut warm,
         ) {
@@ -2683,38 +2763,34 @@ impl MusicApp {
                 self.error_msg = Some(e)
             }
         }
-        ui.label(RichText::new(t(lang,"按顺序尝试，优先使用单曲指定和上次成功的音源。公开目录会按歌名或歌手查询公有领域及 CC0 录音。","Track preferences and recent successes take priority. Public catalogs search by title or artist for public domain and CC0 audio.")).size(12.).color(pal.dim));
+        if toggle_row(
+            ui,
+            pal,
+            t(lang, "提前缓冲下一首", "Buffer next track"),
+            t(
+                lang,
+                "曲末预取开头 256 KiB，需额外流量，开启时同时启用预热",
+                "Fetch up to 256 KiB near the end. Uses data and enables prewarming.",
+            ),
+            &mut buffer,
+        ) {
+            if let Err(e) =
+                resolver::sources::change(0, if buffer { "buffer_on" } else { "buffer_off" })
+            {
+                self.error_msg = Some(e)
+            }
+        }
+        ui.label(RichText::new(t(lang,"优先使用单曲指定和上次成功的音源。公开目录会按歌名或歌手查询公有领域及 CC0 录音。","Track preferences and recent successes take priority. Public catalogs search by title or artist for public domain and CC0 audio.")).size(12.).color(pal.dim));
         let mut action = None;
         for (pos, r) in resolver::sources::rows(None).into_iter().enumerate() {
             let i = r.id;
-            let name = if i == 0 {
-                t(lang, "默认在线解析", "Online")
-            } else if i == 6 {
-                t(lang, "自定义 HTTPS 曲库", "Custom HTTPS library")
-            } else {
-                r.name
-            };
+            let name = source_label(lang, &r);
             let detail = if self.source_testing[i] {
                 t(lang, "测试中…", "Testing…")
             } else {
                 &r.status
             };
-            let translated = if lang == Lang::En {
-                detail
-                    .replace("冷却中", "Cooling down")
-                    .replace(" 秒", " s")
-                    .replace("连接正常", "Reachable")
-                    .replace("连接失败", "Unavailable")
-                    .replace("播放可用", "Ready")
-                    .replace("未测试", "Not tested")
-                    .replace("无匹配录音", "No match")
-                    .replace("未连接", "Not connected")
-                    .replace("已停用", "Disabled")
-                    .replace("等待重试", "Retry available")
-                    .replace("请求失败", "Request failed")
-            } else {
-                detail.to_string()
-            };
+            let translated = source_status(lang, detail);
             setting_row(
                 ui,
                 pal,
@@ -2914,22 +2990,30 @@ impl MusicApp {
     fn render_settings(&mut self, ui: &mut egui::Ui, pal: Pal, ctx: &egui::Context) {
         let lang = self.lang();
         let tr = |zh, en| t(lang, zh, en);
-        let mut tab = self.appearance_open as usize;
+        let mut tab = self.settings_page;
         segments(
             ui,
             pal,
             &mut tab,
-            &[tr("常规", "General"), tr("外观", "Appearance")],
+            &[
+                tr("常规", "General"),
+                tr("外观", "Appearance"),
+                tr("设备互联", "Devices"),
+            ],
             82.,
         );
-        self.appearance_open = tab == 1;
+        self.settings_page = tab;
         ui.add_space(12.);
         egui::ScrollArea::vertical()
             .id_salt(("settings", tab))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
-                if self.appearance_open {
+                if tab == 2 {
+                    self.device_page(ui, pal, ctx);
+                    return;
+                }
+                if tab == 1 {
                     self.appearance_page(ui, pal, ctx);
                     return;
                 }
@@ -3682,6 +3766,32 @@ impl eframe::App for MusicApp {
         self.poll_qr(ctx);
         self.poll_smtc(ctx);
 
+        if let Some((generation, old)) = self.pending_stream {
+            let id = resolver::stream::id(generation);
+            if id != old {
+                self.pending_stream = Some((generation, id));
+                let lang = self.lang();
+                if id != 0 {
+                    self.audio.early(
+                        id,
+                        self.saved.settings.volume,
+                        self.current_song.as_ref().map_or(0, |s| s.duration_secs),
+                    );
+                    self.current_via = t(lang, "流式播放", "Streaming").into();
+                    self.status_msg = t(
+                        lang,
+                        "正在播放，后台继续缓冲和校验",
+                        "Streaming and validating audio",
+                    )
+                    .into();
+                    self.loading_audio = false;
+                } else {
+                    self.audio.stop();
+                    self.loading_audio = true;
+                    self.current_via = t(lang, "重新解析…", "Retrying…").into();
+                }
+            }
+        }
         let snap = self.audio.snapshot();
         if snap.is_playing
             && !snap.finished
@@ -3701,7 +3811,9 @@ impl eframe::App for MusicApp {
         }
         if snap.finished {
             self.audio.clear_finished();
-            self.play_next(false, ctx);
+            if self.pending_stream.is_none() {
+                self.play_next(false, ctx);
+            }
         }
         self.sync_smtc(&snap);
 
@@ -3746,10 +3858,10 @@ impl eframe::App for MusicApp {
         }
 
         // Sync native Win10/Win11 titlebar theme & Win11 rounded corners
-        if self.chrome_dark_synced != Some(dark) {
-            if win_platform::apply_main_window_chrome("Rust Music", dark) {
-                self.chrome_dark_synced = Some(dark);
-            }
+        if self.chrome_dark_synced != Some(dark)
+            && win_platform::apply_main_window_chrome("Rust Music", dark)
+        {
+            self.chrome_dark_synced = Some(dark);
         }
 
         // The header, navigation and content share one continuous backdrop.
@@ -4014,16 +4126,33 @@ impl eframe::App for MusicApp {
                                     SearchFilter::Kuwo,
                                     SearchFilter::QQ,
                                     SearchFilter::Netease,
+                                    SearchFilter::Open,
                                 ] {
                                     let selected = self.search_filter == f;
                                     if seg_pill(ui, pal, selected, f.label(lang)).clicked() {
                                         self.search_filter = f;
-                                        if !self.search_input.trim().is_empty() {
+                                        if self.search_input.trim().is_empty() {
+                                            self.search_seq += 1;
+                                            self.searching = false;
+                                            self.last_query.clear();
+                                            self.search_results.clear();
+                                        } else {
                                             self.start_search(ctx);
                                         }
                                     }
                                 }
                             });
+                            if self.search_filter == SearchFilter::Open {
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "ccMixter 的独立音乐、美国国会图书馆的历史录音与 Keynata Commons 的 CC0 生成器乐",
+                                        "Independent music from ccMixter, Library of Congress recordings and CC0 generated instrumentals from Keynata Commons",
+                                    ))
+                                    .size(12.)
+                                    .color(pal.dim),
+                                );
+                            }
                             ui.add_space(12.);
                         }
                         if let Some((msg, dir)) = self.download_notice.clone() {
@@ -4214,7 +4343,7 @@ impl eframe::App for MusicApp {
                                     .truncate(),
                                 );
                                 ui.horizontal(|ui| {
-                                    badge(ui, song.platform);
+                                    badge(ui, song.platform, lang);
                                     if snap.is_playing {
                                         self.draw_wave(ui, true, pal.accent, Vec2::new(16.0, 11.0));
                                     }
@@ -4369,7 +4498,11 @@ impl eframe::App for MusicApp {
                             self.audio.seek(pos);
                         }
                         ui.label(
-                            RichText::new(fmt_secs(total))
+                            RichText::new(if total > 0.0 {
+                                fmt_secs(total)
+                            } else {
+                                "--:--".to_owned()
+                            })
                                 .size(11.0)
                                 .monospace()
                                 .color(pal.faint),
@@ -4683,12 +4816,49 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals_of(theme, visuals);
 }
 
-fn badge(ui: &mut egui::Ui, p: Platform) {
+fn source_label(lang: Lang, row: &resolver::sources::Row) -> &'static str {
+    match row.id {
+        0 => t(lang, "默认在线解析", "Online"),
+        6 => t(lang, "自定义 HTTPS 曲库", "Custom HTTPS library"),
+        _ => row.name,
+    }
+}
+
+fn source_status(lang: Lang, detail: &str) -> String {
+    if lang == Lang::Zh {
+        return detail.to_owned();
+    }
+    detail
+        .replace("冷却中", "Cooling down")
+        .replace(" 秒", " s")
+        .replace("连接正常", "Reachable")
+        .replace("目录可达", "Catalog reachable")
+        .replace("连接失败", "Unavailable")
+        .replace("播放可用", "Ready")
+        .replace("未测试", "Not tested")
+        .replace("无匹配录音", "No match")
+        .replace("未连接", "Not connected")
+        .replace("已停用", "Disabled")
+        .replace("等待重试", "Retry available")
+        .replace("请求失败", "Request failed")
+        .replace("社区 1 台", "1 paired device")
+        .replace("社区 ", "")
+        .replace(" 台", " paired devices")
+        .replace("暂无成功", "No successes yet")
+}
+
+fn badge(ui: &mut egui::Ui, p: Platform, lang: Lang) {
+    let label = match p {
+        Platform::Open => t(lang, "公开", "Open"),
+        Platform::Local => t(lang, "本地", "Local"),
+        _ => p.short(),
+    };
     let col = match p {
         Platform::Kuwo => Color32::from_rgb(230, 145, 30),
         Platform::Local => Color32::from_rgb(92, 119, 200),
         Platform::QQ => Color32::from_rgb(38, 178, 106),
         Platform::Netease => Color32::from_rgb(224, 65, 65),
+        Platform::Open => Color32::from_rgb(20, 153, 144),
     };
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
@@ -4700,7 +4870,7 @@ fn badge(ui: &mut egui::Ui, p: Platform) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(p.short()).size(10.0).strong().color(col));
+            ui.label(RichText::new(label).size(10.0).strong().color(col));
         });
 }
 
@@ -4711,6 +4881,16 @@ fn fmt_secs(secs: f64) -> String {
 
 #[test]
 fn right_click_offers_download_and_waits_for_selection() {
+    verify_download_menu(Platform::Netease);
+}
+
+#[test]
+fn open_recording_can_be_downloaded_but_not_switched() {
+    verify_download_menu(Platform::Open);
+}
+
+#[cfg(test)]
+fn verify_download_menu(platform: Platform) {
     use egui::{Event, PointerButton, RawInput};
     let ctx = egui::Context::default();
     let mut app = MusicApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -4718,7 +4898,7 @@ fn right_click_offers_download_and_waits_for_selection() {
     app.download_tx = tx;
     app.nav = NavTab::Playlists;
     let songs = [Song {
-        platform: Platform::Netease,
+        platform,
         id: "demo".into(),
         title: "Demo".into(),
         artist: "Artist".into(),
@@ -4752,14 +4932,17 @@ fn right_click_offers_download_and_waits_for_selection() {
     }
     let out = frame(pos, PointerButton::Secondary, None);
     let mut point = None;
+    let mut can_switch = false;
     for shape in out.shapes {
         if let egui::Shape::Text(t) = shape.shape {
+            can_switch |= t.galley.text().contains("切换音源");
             if t.galley.text().contains("下载歌曲") {
                 point = Some(t.pos + t.galley.size() * 0.5);
             }
         }
     }
     assert!(rx.try_recv().is_err());
+    assert_eq!(can_switch, platform != Platform::Open);
     let menu = point.expect("download menu missing");
     for down in [None, Some(true), Some(false)] {
         let _ = frame(menu, PointerButton::Primary, down);

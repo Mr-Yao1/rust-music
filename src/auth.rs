@@ -137,10 +137,10 @@ pub fn check_qr_status(unikey: &str) -> QrStatus {
             if let Some(c_str) = json.get("cookie").and_then(|v| v.as_str()) {
                 for seg in c_str.split(';') {
                     let s = seg.trim();
-                    if s.starts_with("MUSIC_U=") || s.starts_with("__csrf=") {
-                        if !cookie_parts.iter().any(|p| p == s) {
-                            cookie_parts.push(s.to_string());
-                        }
+                    if (s.starts_with("MUSIC_U=") || s.starts_with("__csrf="))
+                        && !cookie_parts.iter().any(|p| p == s)
+                    {
+                        cookie_parts.push(s.to_string());
                     }
                 }
             }

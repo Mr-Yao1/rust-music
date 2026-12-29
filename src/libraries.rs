@@ -3,7 +3,7 @@
 use super::sources::{self, Problem, Work};
 #[cfg(test)]
 use super::{atomic, PathBuf};
-use super::{inspect, score, Client, Platform, Song, MAX};
+use super::{score, Client, Platform, Song, MAX};
 use reqwest::{blocking::RequestBuilder, redirect::Policy, Url};
 use serde_json::Value;
 use std::{io::Read, sync::RwLock, time::Duration};
@@ -218,10 +218,9 @@ impl Server {
     }
     fn fetch(&self, c: &Client, s: &Song, work: Option<&Work>) -> Res<(Vec<u8>, &'static str)> {
         let id = self.search(c, s)?;
-        let mut permit = match work {
-            Some(w) => Some(w.acquire().ok_or(NETWORK)?),
-            None => None,
-        };
+        if work.is_some_and(|w| !w.active()) {
+            return Err(NETWORK);
+        }
         let request = if self.index == 2 {
             self.catalog_request(c, Url::parse(&id).map_err(|_| BAD)?)?
         } else if self.index == 0 {
@@ -236,15 +235,10 @@ impl Server {
         if size.is_some_and(|v| v > MAX) {
             return Err("文件过大");
         }
-        let mut data = Vec::new();
-        response
-            .take(MAX + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| NETWORK)?;
-        if data.len() as u64 > MAX || size.is_some_and(|n| n != data.len() as u64) {
-            return Err(FORMAT);
-        }
-        let result = inspect(data, s.duration_secs).map_err(|e| {
+        let (data, mut permit) =
+            super::stream::incoming(response, size, vec![], s.duration_secs, work)
+                .map_err(|_| NETWORK)?;
+        let result = super::stream::validate(data, s.duration_secs, work).map_err(|e| {
             sources::note(NAMES[self.index], &e);
             "版本时长不符或文件损坏"
         })?;

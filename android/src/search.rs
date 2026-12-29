@@ -1,18 +1,149 @@
 use crate::model::{Platform, SearchFilter, Song};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub fn http_client(timeout_secs: u64) -> Client {
+    http_with_connect_timeout(timeout_secs, timeout_secs)
+}
+
+pub(crate) fn http_with_connect_timeout(timeout_secs: u64, connect_secs: u64) -> Client {
     Client::builder()
+        .connect_timeout(Duration::from_secs(connect_secs))
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(UA)
         .build()
         .expect("failed to build reqwest client")
+}
+
+static SEARCH: LazyLock<Client> = LazyLock::new(|| http_client(8));
+const RECENT_TTL: Duration = Duration::from_secs(180);
+const MAX_BATCHES: usize = 12;
+const MAX_ROWS: usize = 25;
+const MAX_METADATA: usize = 768;
+
+// A batch represents exactly one search or one successful cross-catalogue
+// lookup. Never use an unrelated search as a generic index of title matches.
+#[derive(Default)]
+struct Recent(VecDeque<(Instant, Arc<[Song]>)>);
+static RECENT: Mutex<Recent> = Mutex::new(Recent(VecDeque::new()));
+
+fn metadata(song: &Song) -> Option<Song> {
+    let fields = [&song.id, &song.title, &song.artist, &song.album];
+    if matches!(song.platform, Platform::Local | Platform::Open)
+        || song.id.trim().is_empty()
+        || song.title.trim().is_empty()
+        || song.artist.trim().is_empty()
+        || fields.iter().map(|s| s.len()).sum::<usize>() > MAX_METADATA
+        || fields.iter().any(|s| s.contains("://") || s.contains('\0'))
+    {
+        return None;
+    }
+    Some(Song {
+        platform: song.platform,
+        id: song.id.clone(),
+        title: song.title.clone(),
+        artist: song.artist.clone(),
+        album: song.album.clone(),
+        duration_secs: song.duration_secs,
+        cover_url: None,
+    })
+}
+
+impl Recent {
+    fn retain_batch(&mut self, lists: &[&[Song]], now: Instant) {
+        let rows: Vec<_> = lists
+            .iter()
+            .flat_map(|list| list.iter().take(MAX_ROWS))
+            .filter_map(metadata)
+            .collect();
+        let Some(first) = rows.first() else { return };
+        if !rows.iter().any(|s| s.platform != first.platform) {
+            return;
+        }
+        if self.0.len() >= MAX_BATCHES {
+            self.0.pop_back();
+        }
+        self.0.push_front((now, rows.into()));
+    }
+
+    fn batch(&mut self, song: &Song, dest: Platform, now: Instant) -> Option<Arc<[Song]>> {
+        self.0
+            .retain(|(at, _)| now.saturating_duration_since(*at) < RECENT_TTL);
+        let target = metadata(song)?;
+        self.0.iter().find_map(|(_, rows)| {
+            (rows.contains(&target) && rows.iter().any(|s| s.platform == dest))
+                .then(|| rows.clone())
+        })
+    }
+}
+
+fn lookup(
+    recent: &Mutex<Recent>,
+    song: &Song,
+    dest: Platform,
+    score: impl Fn(&Song, &Song) -> Option<u64>,
+    search: impl FnOnce() -> Vec<Song>,
+) -> Option<Song> {
+    if matches!(song.platform, Platform::Local | Platform::Open)
+        || !matches!(dest, Platform::Kuwo | Platform::Netease)
+    {
+        return None;
+    }
+    if song.platform == dest {
+        return Some(song.clone());
+    }
+    let best = |rows: &[Song]| {
+        rows.iter()
+            .filter(|s| s.platform == dest)
+            .filter_map(|s| Some((score(song, s)?, s)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, s)| s.clone())
+    };
+    // Release the lock before rescoring or touching the network.
+    let batch = recent
+        .lock()
+        .ok()
+        .and_then(|mut c| c.batch(song, dest, Instant::now()));
+    if let Some(hit) = batch.as_deref().and_then(best) {
+        return Some(hit);
+    }
+    let candidate = best(&search())?;
+    if let Ok(mut cache) = recent.lock() {
+        cache.retain_batch(
+            &[std::slice::from_ref(song), std::slice::from_ref(&candidate)],
+            Instant::now(),
+        );
+    }
+    Some(candidate)
+}
+
+pub(crate) fn cached_candidate(
+    song: &Song,
+    dest: Platform,
+    score: impl Fn(&Song, &Song) -> Option<u64>,
+) -> Option<Song> {
+    lookup(&RECENT, song, dest, score, Vec::new)
+}
+
+pub(crate) fn matched_candidate(
+    song: &Song,
+    dest: Platform,
+    score: impl Fn(&Song, &Song) -> Option<u64>,
+) -> Option<Song> {
+    lookup(&RECENT, song, dest, score, || {
+        let q = format!("{} {}", song.title, song.artist);
+        match dest {
+            Platform::Kuwo => search_kuwo(&q, 10),
+            Platform::Netease => search_netease(&q, 10),
+            _ => Vec::new(),
+        }
+    })
 }
 
 /// Search across selected platforms concurrently, then interleave and deduplicate softly.
@@ -23,6 +154,7 @@ pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) 
     }
 
     let (want_kw, want_qq, want_wy) = match filter {
+        SearchFilter::Open => return crate::resolver::sources::search_open(&q, limit_per_platform),
         SearchFilter::All => (true, true, true),
         SearchFilter::Kuwo => (true, false, false),
         SearchFilter::QQ => (false, true, false),
@@ -40,6 +172,10 @@ pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) 
     let kw = h_kw.and_then(|h| h.join().ok()).unwrap_or_default();
     let qq = h_qq.and_then(|h| h.join().ok()).unwrap_or_default();
     let wy = h_wy.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    if let Ok(mut recent) = RECENT.lock() {
+        recent.retain_batch(&[&kw, &qq, &wy], Instant::now());
+    }
 
     // Interleave results so users see Kuwo + QQ + NetEase side by side at the top
     let mut out = Vec::with_capacity(kw.len() + qq.len() + wy.len());
@@ -59,7 +195,7 @@ pub fn search_all(query: &str, filter: SearchFilter, limit_per_platform: usize) 
 }
 
 pub fn search_kuwo(query: &str, limit: usize) -> Vec<Song> {
-    let client = http_client(8);
+    let client = &*SEARCH;
     let url = format!(
         "https://search.kuwo.cn/r.s?all={}&ft=music&rformat=json&encoding=utf8&rn={}&pn=0&vipver=1&client=kt&mobi=1",
         urlencoding::encode(query),
@@ -147,7 +283,7 @@ pub fn search_kuwo(query: &str, limit: usize) -> Vec<Song> {
 }
 
 pub fn search_qq(query: &str, limit: usize) -> Vec<Song> {
-    let client = http_client(8);
+    let client = &*SEARCH;
     let body = json!({
         "comm": { "ct": 19, "cv": 1859, "uin": "0" },
         "req": {
@@ -228,7 +364,7 @@ pub fn search_qq(query: &str, limit: usize) -> Vec<Song> {
 }
 
 pub fn search_netease(query: &str, limit: usize) -> Vec<Song> {
-    let client = http_client(8);
+    let client = &*SEARCH;
     let url = format!(
         "https://music.163.com/api/cloudsearch/pc?s={}&type=1&limit={}&offset=0",
         urlencoding::encode(query),
@@ -329,4 +465,173 @@ fn html_unescape(s: &str) -> String {
     }
     out.push_str(rest);
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(p: Platform, id: &str) -> Song {
+        Song {
+            platform: p,
+            id: id.into(),
+            title: "样本".into(),
+            artist: "甲".into(),
+            album: "录音".into(),
+            duration_secs: 60,
+            cover_url: Some("https://example.invalid/cover".into()),
+        }
+    }
+
+    fn score(a: &Song, b: &Song) -> Option<u64> {
+        let d = a.duration_secs.abs_diff(b.duration_secs);
+        (a.title == b.title && a.artist == b.artist && a.album == b.album && d <= 3).then(|| 3 - d)
+    }
+
+    #[test]
+    fn same_batch_rescores_matches_without_repeating_search() {
+        let s = song(Platform::QQ, "a");
+        let mut live = song(Platform::Kuwo, "live");
+        live.title.push_str(" (Live)");
+        let mut near = song(Platform::Kuwo, "near");
+        near.duration_secs += 2;
+        let other = song(Platform::Netease, "other");
+        let mut recent = Recent::default();
+        recent.retain_batch(
+            &[
+                std::slice::from_ref(&s),
+                &[live, song(Platform::Kuwo, "exact"), near],
+                &[other],
+            ],
+            Instant::now(),
+        );
+        let cache = Mutex::new(recent);
+        let s = Song {
+            cover_url: None,
+            ..s
+        };
+        let hit = lookup(&cache, &s, Platform::Kuwo, score, || {
+            panic!("unexpected lookup")
+        })
+        .unwrap();
+        assert_eq!(hit.id, "exact");
+        assert!(hit.cover_url.is_none());
+        let hit = lookup(&cache, &s, Platform::Netease, score, || {
+            panic!("unexpected lookup")
+        })
+        .unwrap();
+        assert_eq!(hit.id, "other");
+        assert!(lookup(&cache, &s, Platform::Kuwo, |_, _| None, Vec::new).is_none());
+    }
+
+    #[test]
+    fn different_result_sets_and_expired_metadata_do_not_mix() {
+        let now = Instant::now();
+        let target = song(Platform::QQ, "a");
+        let mut recent = Recent::default();
+        recent.retain_batch(
+            &[
+                &[target.clone(), song(Platform::Netease, "n")],
+                &[song(Platform::Kuwo, "k")],
+            ],
+            now,
+        );
+        recent.retain_batch(
+            &[
+                &[song(Platform::QQ, "other")],
+                &[song(Platform::Kuwo, "unrelated")],
+            ],
+            now,
+        );
+        for changed in [
+            Song {
+                id: "x".into(),
+                ..target.clone()
+            },
+            Song {
+                album: "other".into(),
+                ..target.clone()
+            },
+            Song {
+                artist: "乙".into(),
+                ..target.clone()
+            },
+            Song {
+                title: "live".into(),
+                ..target.clone()
+            },
+            Song {
+                duration_secs: 61,
+                ..target.clone()
+            },
+        ] {
+            assert!(recent.batch(&changed, Platform::Kuwo, now).is_none());
+        }
+        let hit = recent.batch(&target, Platform::Kuwo, now).unwrap();
+        assert!(hit.iter().any(|r| r.id == "k"));
+        assert!(hit.iter().all(|r| r.id != "unrelated"));
+        assert!(recent
+            .batch(&target, Platform::Kuwo, now + RECENT_TTL)
+            .is_none());
+    }
+
+    #[test]
+    fn only_positive_metadata_is_retained() {
+        let cache = Mutex::new(Recent::default());
+        let target = song(Platform::QQ, "a");
+        let mut wrong = song(Platform::Kuwo, "different");
+        wrong.duration_secs += 60;
+        assert!(lookup(&cache, &target, Platform::Kuwo, score, || vec![wrong]).is_none());
+        assert!(lookup(&cache, &target, Platform::Kuwo, score, Vec::new).is_none());
+        assert!(cache.lock().unwrap().0.is_empty());
+        let hit = lookup(&cache, &target, Platform::Kuwo, score, || {
+            vec![song(Platform::Kuwo, "right")]
+        })
+        .unwrap();
+        assert_eq!(hit.id, "right");
+        let hit = lookup(&cache, &target, Platform::Kuwo, score, || {
+            panic!("repeated query")
+        })
+        .unwrap();
+        assert_eq!(hit.id, "right");
+        assert!(hit.cover_url.is_none());
+        let local = song(Platform::Local, "never-send");
+        assert!(lookup(&cache, &local, Platform::Kuwo, score, || panic!(
+            "local lookup"
+        ))
+        .is_none());
+        assert!(lookup(&cache, &target, Platform::Local, score, || panic!(
+            "local destination"
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn metadata_limits_exclude_links_and_local_songs() {
+        let mut recent = Recent::default();
+        let now = Instant::now();
+        let songs = vec![song(Platform::Kuwo, "k"); MAX_ROWS + 10];
+        let invalid = [
+            song(Platform::Local, "file"),
+            song(Platform::QQ, "https://example.invalid/media"),
+            song(Platform::Kuwo, &"x".repeat(MAX_METADATA)),
+        ];
+        recent.retain_batch(&[&invalid], now);
+        assert!(recent.0.is_empty());
+        for n in 0..=MAX_BATCHES {
+            recent.retain_batch(
+                &[&invalid, &songs, &[song(Platform::QQ, &n.to_string())]],
+                now,
+            );
+        }
+        assert_eq!(recent.0.len(), MAX_BATCHES);
+        assert!(recent
+            .0
+            .iter()
+            .all(|(_, rows)| rows.len() == MAX_ROWS + 1
+                && rows.iter().all(|s| s.cover_url.is_none())));
+        assert!(recent
+            .batch(&song(Platform::QQ, "0"), Platform::Kuwo, now)
+            .is_none());
+    }
 }

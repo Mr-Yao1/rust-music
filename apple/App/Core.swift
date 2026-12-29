@@ -87,7 +87,7 @@ enum Core {
         let src = temp.appendingPathComponent(token+".input")
         let dst = temp.appendingPathComponent(token+".out")
         defer { try? fm.removeItem(at:src); try? fm.removeItem(at:dst) }
-        if song.str("platform") == "Local" {
+        if song.str("platform") == "Local" && !song.str("id").hasPrefix("peer://") {
             let path = call("audio",song).str("uri")
             guard !path.isEmpty else { throw MusicError(text:"本地文件不可用") }
             try fm.copyItem(at:URL(fileURLWithPath:path),to:src)

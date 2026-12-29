@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 mod export;
+mod live;
 mod model;
 mod playlist;
 mod resolver;
@@ -102,9 +103,7 @@ impl Library {
         let idx = match op {
             "prev" => (self.index + n - 1) % n,
             "complete" if self.mode == 1 => self.index,
-            _ if self.mode == 2 && n > 1 => {
-                self.upcoming.shuffled(self.index, n)
-            }
+            _ if self.mode == 2 && n > 1 => self.upcoming.shuffled(self.index, n),
             _ => (self.index + 1) % n,
         };
         self.upcoming = Default::default();
@@ -133,14 +132,32 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     if ROOT.get().is_none() {
         return Err("尚未初始化".into());
     }
-    if op == "check_update" { return updates::check(key,idx as u64); }
-    if op == "source_begin" { return Ok(json!({"request":resolver::sources::begin()})); }
-    if op == "sources" { return resolver::sources::command(arg); }
-    if op=="library_address" {return Ok(json!({"url":resolver::libraries::address(idx)}))}
-    if op=="library_restore" || op=="library_test" {
-        let url=arg["url"].as_str().unwrap_or("");
-        if op=="library_test" {resolver::libraries::test(idx,url,key)?;}else{resolver::libraries::connect(idx,url,key,false)?;}
-        return Ok(json!({"ok":true}))
+    if op == "check_update" {
+        return updates::check(key, idx as u64);
+    }
+    if op == "source_begin" {
+        return Ok(json!({"request":resolver::sources::begin()}));
+    }
+    if op == "peer" {
+        return resolver::peer::command(arg);
+    }
+    if op == "stream" {
+        return Ok(resolver::stream::info(arg["request"].as_u64().unwrap_or(0)));
+    }
+    if op == "sources" {
+        return resolver::sources::command(arg);
+    }
+    if op == "library_address" {
+        return Ok(json!({"url":resolver::libraries::address(idx)}));
+    }
+    if op == "library_restore" || op == "library_test" {
+        let url = arg["url"].as_str().unwrap_or("");
+        if op == "library_test" {
+            resolver::libraries::test(idx, url, key)?;
+        } else {
+            resolver::libraries::connect(idx, url, key, false)?;
+        }
+        return Ok(json!({"ok":true}));
     }
     let db = LIBRARY.get_or_init(|| Mutex::new(Library::load()));
     let lock = || db.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,7 +169,8 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 SearchFilter::Kuwo,
                 SearchFilter::QQ,
                 SearchFilter::Netease,
-            ][idx.min(3)];
+                SearchFilter::Open,
+            ][idx.min(4)];
             let result = search::search_all(key, filter, 25);
             let count = result.len();
             lock().results = result;
@@ -169,7 +187,7 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
         }
         "audio" | "lyrics" | "art" => {
             let song: Song = serde_json::from_value(arg.clone()).map_err(|_| "无效曲目")?;
-            if song.platform == Platform::Local {
+            if song.platform == Platform::Local && !song.id.starts_with("peer://") {
                 return if op == "audio" && song.id.starts_with("local://") {
                     let name = &song.id[8..];
                     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
@@ -180,6 +198,9 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     Ok(json!({}))
                 };
             }
+            if song.platform == Platform::Local && op != "audio" {
+                return Ok(json!({}));
+            }
             if op == "lyrics" {
                 let lines=resolver::fetch_lyrics(&song).into_iter().map(|l|json!({"ms":(l.time_secs*1000.)as i64,"text":l.text,"sub":l.translation})).collect::<Vec<_>>();
                 return Ok(json!({"lines":lines}));
@@ -189,12 +210,16 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 return Ok(json!({"path":path}));
             }
             let quality = [Quality::Q128k, Quality::Q320k, Quality::Flac][lock().quality.min(2)];
-            let local = if arg["skipLocal"]==true{vec![]}else{lock().local.clone()};
+            let local = if arg["skipLocal"] == true {
+                vec![]
+            } else {
+                lock().local.clone()
+            };
             let request = arg["request"].as_u64().ok_or("无效播放请求")?;
-            let (path, via) = resolver::fetch_with_library(&song,quality,&local,request)?;
+            let (path, via) = resolver::fetch_with_library(&song, quality, &local, request)?;
             let limit = lock().limit;
             storage::maintain_cache(limit, Some(&song));
-            return Ok(json!({"uri":path,"via":via}));
+            return Ok(json!({"uri":path,"via":via,"stream":resolver::stream::id(request)}));
         }
         "cache" => return Ok(json!({"size":storage::format_bytes(storage::cache_total_bytes())})),
         "clear" => {
@@ -210,8 +235,14 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
             if l.mode != 1 {
                 let q = [Quality::Q128k, Quality::Q320k, Quality::Flac][l.quality.min(2)];
                 let list = &mut *l;
-                list.upcoming.tick(&list.queue, list.index, list.mode == 2, q,
-                    arg["pos"].as_u64().unwrap_or(0), arg["total"].as_u64().unwrap_or(0));
+                list.upcoming.tick(
+                    &list.queue,
+                    list.index,
+                    list.mode == 2,
+                    q,
+                    arg["pos"].as_u64().unwrap_or(0),
+                    arg["total"].as_u64().unwrap_or(0),
+                );
             }
             return Ok(json!({}));
         }
@@ -234,6 +265,16 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     duration_secs: item["duration"].as_u64().unwrap_or(0) / 1000,
                 });
             }
+        }
+        "peer_play" => {
+            let peers = resolver::peer::listing();
+            let index = peers
+                .iter()
+                .position(|s| s.id == key)
+                .ok_or("共享曲目已不可用")?;
+            l.queue = peers;
+            l.upcoming = Default::default();
+            l.index = index;
         }
         "play" => {
             if idx >= l.list(key).len() {
@@ -291,7 +332,10 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
         "translate" => l.translate = !l.translate,
         "download_format" => l.download_format = idx.min(1),
         "download_quality" => l.download_quality = idx.min(3),
-        "quality" => { l.quality = idx.min(2); resolver::prewarm::cancel(); }
+        "quality" => {
+            l.quality = idx.min(2);
+            resolver::prewarm::cancel();
+        }
         "limit" => {
             l.limit = idx.min(1024) as u32;
             storage::maintain_cache(l.limit, l.song());
@@ -303,7 +347,11 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
     Ok(l.overview())
 }
 
-/// The Swift bridge supplies a NUL-terminated UTF-8 JSON object and frees the reply once.
+/// Execute one request from the Swift bridge. Free the result once with `rm_free`.
+///
+/// # Safety
+/// A non-null request must point to a readable NUL-terminated UTF-8 JSON string
+/// that remains valid and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn rm_call(req: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     if req.is_null() {
@@ -318,6 +366,11 @@ pub unsafe extern "C" fn rm_call(req: *const std::ffi::c_char) -> *mut std::ffi:
     .unwrap_or_else(|e| json!({"error":e}));
     std::ffi::CString::new(result.to_string()).map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
+/// Release a response returned by `rm_call`.
+///
+/// # Safety
+/// Pass either null or the original, unmodified pointer returned by `rm_call`.
+/// A non-null pointer must still be owned by the caller and may be freed only once.
 #[no_mangle]
 pub unsafe extern "C" fn rm_free(p: *mut std::ffi::c_char) {
     if !p.is_null() {
@@ -339,20 +392,53 @@ fn bridge() {
     let root = std::env::temp_dir().join(format!("rustmusic-apple-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     call("init", json!({"key":root}));
-    let rows=call("sources",json!({}));
-    assert_eq!(rows["rows"].as_array().unwrap().len(),7);
-    let rows=call("sources",json!({"action":"up","i":1}));
-    assert_eq!(rows["rows"][0]["id"],1);
-    let track=json!({"platform":"QQ","id":"demo","title":"测试","artist":"甲","album":"","duration_secs":6});
-    let picked=call("sources",json!({"action":"choose","i":1,"song":track}));
-    assert_eq!(picked["rows"][0]["selected"],true);
-    assert!(call("sources",json!({"action":"choose","i":200,"song":track})).get("error").is_some());
-    let cleared=call("sources",json!({"action":"auto","song":track}));
-    assert_eq!(cleared["rows"][0]["selected"],false);
-    let old=call("source_begin",json!({}));
-    call("source_begin",json!({}));
-    let mut stale=track.clone();stale["request"]=old["request"].clone();
-    assert_eq!(call("audio",stale)["error"],"已切换歌曲");
+    let rows = call("sources", json!({}));
+    let items = rows["rows"].as_array().unwrap();
+    assert_eq!(items.len(), resolver::sources::COUNT);
+    for (i, name) in [
+        (7, "ccMixter"),
+        (8, "National Jukebox"),
+        (9, "Keynata Commons"),
+    ] {
+        assert_eq!(items[i]["name"], name);
+        assert_eq!(items[i]["connected"], true);
+    }
+    for i in [7, 9] {
+        assert_eq!(
+            call("sources", json!({"action":"disable","i":i}))["rows"][i as usize]["enabled"],
+            false
+        );
+    }
+    let found = call("search", json!({"key":"waiting smith","i":4}));
+    assert!(found["count"].as_u64().unwrap() > 0);
+    assert!(LIBRARY
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .results
+        .iter()
+        .any(|s| s.platform == Platform::Open && s.id == "loc-33811"));
+    for i in [7, 9] {
+        call("sources", json!({"action":"enable","i":i}));
+    }
+    let rows = call("sources", json!({"action":"up","i":1}));
+    assert_eq!(rows["rows"][0]["id"], 1);
+    let track = json!({"platform":"QQ","id":"demo","title":"测试","artist":"甲","album":"","duration_secs":6});
+    let picked = call("sources", json!({"action":"choose","i":1,"song":track}));
+    assert_eq!(picked["rows"][0]["selected"], true);
+    assert!(
+        call("sources", json!({"action":"choose","i":200,"song":track}))
+            .get("error")
+            .is_some()
+    );
+    let cleared = call("sources", json!({"action":"auto","song":track}));
+    assert_eq!(cleared["rows"][0]["selected"], false);
+    let old = call("source_begin", json!({}));
+    call("source_begin", json!({}));
+    let mut stale = track.clone();
+    stale["request"] = old["request"].clone();
+    assert_eq!(call("audio", stale)["error"], "已切换歌曲");
     fs::remove_file(root.join("sources.json")).unwrap();
     let v = call(
         "local",

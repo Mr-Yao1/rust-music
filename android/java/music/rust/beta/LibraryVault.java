@@ -60,4 +60,33 @@ final class LibraryVault {
             return url.isEmpty()?"已断开曲库":"曲库连接成功";
         }catch(Exception e){return "无法安全保存曲库密钥";}
     }
+
+    // The Noise identity has its own purpose tag, independent of library credentials.
+    static synchronized String unlockPeer(Context c){
+        byte[] raw=null;
+        try{
+            android.content.SharedPreferences prefs=c.getSharedPreferences(ALIAS,0);
+            String stored=prefs.getString("peer-v1",null);
+            Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
+            byte[] aad="rustmusic.device.v1".getBytes(StandardCharsets.UTF_8);
+            if(stored==null){
+                raw=new byte[32];new java.security.SecureRandom().nextBytes(raw);
+                cipher.init(Cipher.ENCRYPT_MODE,key());
+                cipher.updateAAD(aad);
+                String text=Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP)+":"+
+                            Base64.encodeToString(cipher.doFinal(raw),Base64.NO_WRAP);
+                if(!prefs.edit().putString("peer-v1",text).commit())return "设备密钥保存失败";
+            }else{
+                String[] parts=stored.split(":");
+                cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,Base64.decode(parts[0],Base64.NO_WRAP)));
+                cipher.updateAAD(aad);
+                raw=cipher.doFinal(Base64.decode(parts[1],Base64.NO_WRAP));
+            }
+            String alphabet="0123456789abcdef";
+            StringBuilder id=new StringBuilder(64);
+            for(byte b:raw)id.append(alphabet.charAt((b&255)>>>4)).append(alphabet.charAt(b&15));
+            return Core.call("peer",Core.obj("action","identity","key",id.toString())).optString("error","");
+        }catch(Exception e){return "无法从 Android 密钥库解锁设备";}
+        finally{if(raw!=null)java.util.Arrays.fill(raw,(byte)0);}
+    }
 }

@@ -84,20 +84,20 @@ public class Playback extends Service {
   publish();
  }
  void clear(){
-  main.removeCallbacks(warmNext);
-  generation++;ready=false;duration=0;want=false;resume=false;
-  if(eq!=null){eq.release();eq=null;}
-  if(player!=null){player.release();player=null;}
+  generation++;want=false;resume=false;
+  releasePlayer();streamFailed=false;recorded=false;finalResult=null;
  }
  void error(String message){failure=message;clear();revision++;stopSelf();}
  void choose(String op,String key,int i){
   JSONObject data=call(op,key==null?"":key,i);
+  long request=call("source_begin").optLong("request");
   clear();int g=generation;
   song=data.optJSONObject("current");art=null;lines=null;failure="";revision++;
   if(song==null){error(data.optString("error","请先选择歌曲"));return;}
   want=true;publish();
   final JSONObject track=song;
-  try{track.put("request",call("source_begin").getLong("request"));}catch(JSONException e){error("无法创建播放请求");return;}
+  try{track.put("request",request);}catch(JSONException e){error("无法创建播放请求");return;}
+  if(!text(track,"id").startsWith("content://"))watchStream(g,request);
   io.execute(()->{
    Bitmap b=cover(track);
    main.post(()->{if(g==generation&&b!=null){art=b;publish();}});
@@ -117,26 +117,78 @@ public class Playback extends Service {
    final JSONObject result=resolved;
    main.post(()->{
     if(g!=generation)return;
+    finalResult=result;
     if(result.optString("via").startsWith("备用"))android.widget.Toast.makeText(this,result.optString("via"),android.widget.Toast.LENGTH_SHORT).show();
     if(result.has("error")){error(result.optString("error"));return;}
-    try{
-     MediaPlayer p=player=new MediaPlayer();
-     p.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);p.setAudioAttributes(attrs);
-     p.setOnErrorListener((m,x,y)->{if(g==generation)error("无法播放该音频");return true;});
-     p.setOnCompletionListener(m->{if(g==generation)choose("complete","",0);});
-     p.setOnSeekCompleteListener(m->{if(g==generation)publish();});
-     p.setOnPreparedListener(m->{
-      if(g!=generation)return;
-      duration=m.getDuration();ready=true;applyEq(call("state").optInt("preset"));
-      call("started");revision++;
-      if(want)start();else publish();
-     });
-     String uri=result.optString("uri");
-     if(uri.startsWith("content:"))p.setDataSource(this,Uri.parse(uri));else p.setDataSource(uri);
-     p.prepareAsync();
-    }catch(Exception e){error("音频不可用，请重新导入或切换音源");}
+    if(streamId!=0&&streamId==result.optLong("stream")&&player!=null)return;
+    prepare(g,result.optString("uri"),0,0);
    });
   });
+ }
+ long streamId;
+ JSONObject finalResult;
+ boolean streamFailed,recorded;
+ static final class GrowingAudio extends MediaDataSource {
+  final long id,length;
+  volatile boolean closed;
+  GrowingAudio(long id,long length){this.id=id;this.length=length;}
+  @Override public long getSize(){return length;}
+  @Override public int readAt(long position,byte[] buffer,int offset,int size) throws java.io.IOException {
+   if(closed)return -1;
+   int n=readStream(id,position,buffer,offset,size);
+   if(n< -1)throw new java.io.IOException("stream closed");
+   return n;
+  }
+  @Override public void close(){closed=true;}
+ }
+ void watchStream(int g,long request){
+  if(g!=generation||live!=this||finalResult!=null||streamFailed)return;
+  JSONObject info=call("stream",obj("request",request));
+  long id=info.optLong("id");
+  if(id!=streamId){
+   if(id==0){releasePlayer();publish();}
+   else prepare(g,"",id,info.optLong("len"));
+  }
+  main.postDelayed(()->watchStream(g,request),120);
+ }
+ void releasePlayer(){
+  main.removeCallbacks(warmNext);
+  ready=false;streamId=0;duration=0;
+  if(eq!=null){eq.release();eq=null;}
+  if(player!=null){MediaPlayer old=player;player=null;old.release();}
+ }
+ void failedPlayer(int g,long id){
+  if(g!=generation)return;
+  if(id==0){error(text(song,"platform").equals("Open")?"公开录音暂不可用，请稍后再试":"音频不可用，请重新导入或切换音源");return;}
+  streamFailed=true;releasePlayer();
+  if(finalResult!=null&&!finalResult.has("error"))prepare(g,finalResult.optString("uri"),0,0);
+  else publish();
+ }
+ void prepare(int g,String uri,long id,long len){
+  releasePlayer();
+  streamId=id;
+  try{
+   MediaPlayer p=player=new MediaPlayer();
+   p.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);p.setAudioAttributes(attrs);
+   p.setOnErrorListener((m,x,y)->{if(g==generation&&player==m)failedPlayer(g,id);return true;});
+   p.setOnCompletionListener(m->{
+    if(g!=generation||player!=m)return;
+    if(id!=0&&finalResult==null){failedPlayer(g,id);return;}
+    choose("complete","",0);
+   });
+   p.setOnSeekCompleteListener(m->{if(g==generation&&player==m)publish();});
+   p.setOnPreparedListener(m->{
+    if(g!=generation||player!=m)return;
+    duration=m.getDuration();
+    if(duration<=0)duration=song.optInt("duration_secs")*1000;
+    ready=true;applyEq(call("state").optInt("preset"));
+    if(!recorded){call("started");revision++;recorded=true;}
+    if(want)start();else publish();
+   });
+   if(id!=0)p.setDataSource(new GrowingAudio(id,len));
+   else if(uri.startsWith("content:"))p.setDataSource(this,Uri.parse(uri));else p.setDataSource(uri);
+   p.prepareAsync();
+  }catch(Exception e){failedPlayer(g,id);}
  }
  Bitmap cover(JSONObject s){
   try{
@@ -210,7 +262,7 @@ public class Playback extends Service {
   startForeground(7,n);
  }
  public void onDestroy(){
-  live=null;clear();revision++;manager.abandonAudioFocusRequest(focus);unregisterReceiver(unplug);
+  live=null;call("source_begin");clear();revision++;manager.abandonAudioFocusRequest(focus);unregisterReceiver(unplug);
   session.release();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();
  }
 }

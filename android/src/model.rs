@@ -14,6 +14,7 @@ pub enum Platform {
     Kuwo,
     QQ,
     Netease,
+    Open,
 }
 
 impl Platform {
@@ -23,6 +24,7 @@ impl Platform {
             Platform::Kuwo => "S1",
             Platform::QQ => "S2",
             Platform::Netease => "S3",
+            Platform::Open => "公开",
         }
     }
 
@@ -32,6 +34,7 @@ impl Platform {
             Platform::Kuwo => "KW",
             Platform::QQ => "QQ",
             Platform::Netease => "WY",
+            Platform::Open => "OA",
         }
     }
 }
@@ -48,16 +51,19 @@ pub enum SearchFilter {
     Kuwo,
     QQ,
     Netease,
+    Open,
 }
 
 impl SearchFilter {
     pub fn label(&self, lang: Lang) -> &'static str {
         match (self, lang) {
-            (SearchFilter::All, Lang::Zh) => "全部",
+            (SearchFilter::Open, Lang::Zh) => "开放曲库",
+            (SearchFilter::Open, Lang::En) => "Open catalogs",
+            (SearchFilter::All, Lang::Zh) => "综合搜索",
             (SearchFilter::Kuwo, Lang::Zh) => "源一",
             (SearchFilter::QQ, Lang::Zh) => "源二",
             (SearchFilter::Netease, Lang::Zh) => "源三",
-            (SearchFilter::All, Lang::En) => "All",
+            (SearchFilter::All, Lang::En) => "General",
             (SearchFilter::Kuwo, Lang::En) => "Src 1",
             (SearchFilter::QQ, Lang::En) => "Src 2",
             (SearchFilter::Netease, Lang::En) => "Src 3",

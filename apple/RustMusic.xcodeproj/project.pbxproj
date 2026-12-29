@@ -14,6 +14,7 @@
 	AAAAAAAAAAAAAAAAAAAAAA16 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "RustGlue.h"; sourceTree = "<group>";};
 	AAAAAAAAAAAAAAAAAAAAAA17 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = "<group>";};
 	AAAAAAAAAAAAAAAAAAAAAA18 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RustMusic.app; sourceTree = BUILT_PRODUCTS_DIR;};
+	AAAAAAAAAAAAAAAAAAAAAA19 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DeviceLinks.swift"; sourceTree = "<group>";};
 /* End PBXFileReference section */
 
 /* Begin PBXBuildFile section */
@@ -23,6 +24,7 @@
 	AAAAAAAAAAAAAAAAAAAAAA23 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA13;};
 	AAAAAAAAAAAAAAAAAAAAAA24 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA14;};
 	AAAAAAAAAAAAAAAAAAAAAA25 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA15;};
+	AAAAAAAAAAAAAAAAAAAAAA26 = {isa = PBXBuildFile; fileRef = AAAAAAAAAAAAAAAAAAAAAA19;};
 /* End PBXBuildFile section */
 
 /* Begin PBXProject section */
@@ -35,7 +37,7 @@
 
 /* Begin PBXGroup section */
 	AAAAAAAAAAAAAAAAAAAAAAA3 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAAA4, AAAAAAAAAAAAAAAAAAAAAAA5,); sourceTree = "<group>";};
-	AAAAAAAAAAAAAAAAAAAAAAA4 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA10, AAAAAAAAAAAAAAAAAAAAAA11, AAAAAAAAAAAAAAAAAAAAAA12, AAAAAAAAAAAAAAAAAAAAAA13, AAAAAAAAAAAAAAAAAAAAAA14, AAAAAAAAAAAAAAAAAAAAAA15, AAAAAAAAAAAAAAAAAAAAAA16, AAAAAAAAAAAAAAAAAAAAAA17,); path = App; sourceTree = "<group>";};
+	AAAAAAAAAAAAAAAAAAAAAAA4 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA10, AAAAAAAAAAAAAAAAAAAAAA11, AAAAAAAAAAAAAAAAAAAAAA12, AAAAAAAAAAAAAAAAAAAAAA13, AAAAAAAAAAAAAAAAAAAAAA14, AAAAAAAAAAAAAAAAAAAAAA15, AAAAAAAAAAAAAAAAAAAAAA16, AAAAAAAAAAAAAAAAAAAAAA17, AAAAAAAAAAAAAAAAAAAAAA19,); path = App; sourceTree = "<group>";};
 	AAAAAAAAAAAAAAAAAAAAAAA5 = {isa = PBXGroup; children = (AAAAAAAAAAAAAAAAAAAAAA18,); name = Products; sourceTree = "<group>";};
 /* End PBXGroup section */
 
@@ -44,7 +46,7 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-	AAAAAAAAAAAAAAAAAAAAAAA7 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AAAAAAAAAAAAAAAAAAAAAA20, AAAAAAAAAAAAAAAAAAAAAA21, AAAAAAAAAAAAAAAAAAAAAA22,); runOnlyForDeploymentPostprocessing = 0;};
+	AAAAAAAAAAAAAAAAAAAAAAA7 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AAAAAAAAAAAAAAAAAAAAAA20, AAAAAAAAAAAAAAAAAAAAAA21, AAAAAAAAAAAAAAAAAAAAAA22, AAAAAAAAAAAAAAAAAAAAAA26,); runOnlyForDeploymentPostprocessing = 0;};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */

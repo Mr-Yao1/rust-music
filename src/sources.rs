@@ -10,7 +10,33 @@ use std::{
     },
 };
 
-pub const COUNT: usize = 7;
+#[path = "failures.rs"]
+mod failures;
+
+pub(super) fn public_index(i: usize) -> Option<usize> {
+    match i {
+        1..=3 => Some(i - 1),
+        7..=9 => Some(i - 4),
+        _ => None,
+    }
+}
+
+pub(crate) fn search_open(query: &str, limit: usize) -> Vec<Song> {
+    let enabled = CONFIG.lock().unwrap().enabled;
+    public_audio::search_open(query, limit, enabled[7], enabled[8], enabled[9])
+}
+
+fn direct_source(song: &Song, id: usize) -> bool {
+    song.platform != Platform::Open
+        || match id {
+            7 => song.id.starts_with("mix-"),
+            8 => song.id.starts_with("loc-"),
+            9 => song.id.starts_with("key-"),
+            _ => false,
+        }
+}
+
+pub const COUNT: usize = 10;
 // Stable IDs are persisted and shared with the Java and Swift front ends.
 pub const NAMES: [&str; COUNT] = [
     "默认在线解析",
@@ -20,9 +46,12 @@ pub const NAMES: [&str; COUNT] = [
     "Navidrome",
     "Jellyfin",
     "自定义 HTTPS 曲库",
+    "ccMixter",
+    "National Jukebox",
+    "Keynata Commons",
 ];
-const ORDER: [usize; COUNT] = [0, 1, 2, 3, 4, 5, 6];
-const HEDGE: Duration = Duration::from_millis(1500);
+const ORDER: [usize; COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const HEDGE: Duration = Duration::from_millis(850);
 const COOL: Duration = Duration::from_secs(60);
 const SAVE: &str = "无法保存音源设置";
 const BAD: &str = "无效的音源设置";
@@ -31,6 +60,14 @@ const BAD: &str = "无效的音源设置";
 struct Config {
     #[serde(default)]
     skip_warm: bool,
+    #[serde(default)]
+    classic: bool,
+    #[serde(default)]
+    buffer: bool,
+    #[serde(default)]
+    fixed_order: bool,
+    #[serde(default)]
+    community: bool,
     order: [usize; COUNT],
     enabled: [bool; COUNT],
     pins: BTreeMap<String, usize>,
@@ -40,8 +77,23 @@ impl Config {
     fn new(old: [bool; 3]) -> Self {
         Self {
             skip_warm: false,
+            classic: false,
+            buffer: false,
+            fixed_order: false,
+            community: false,
             order: ORDER,
-            enabled: [true, old[0], old[1], old[2], true, true, true],
+            enabled: [
+                true,
+                old[0],
+                old[1],
+                old[2],
+                true,
+                true,
+                true,
+                old.contains(&true),
+                old.contains(&true),
+                old.contains(&true),
+            ],
             pins: BTreeMap::new(),
             recent: Vec::new(),
         }
@@ -67,7 +119,32 @@ impl Config {
     fn edit(&mut self, id: usize, op: &str) -> Result<(), String> {
         if matches!(op, "warm_on" | "warm_off") {
             self.skip_warm = op == "warm_off";
+            if self.skip_warm {
+                self.buffer = false;
+            }
             return Ok(());
+        }
+        match op {
+            "stream_on" | "stream_off" => {
+                self.classic = op == "stream_off";
+                return Ok(());
+            }
+            "buffer_on" | "buffer_off" => {
+                self.buffer = op == "buffer_on";
+                if self.buffer {
+                    self.skip_warm = false
+                };
+                return Ok(());
+            }
+            "community_on" | "community_off" => {
+                self.community = op == "community_on";
+                return Ok(());
+            }
+            "smart_on" | "smart_off" => {
+                self.fixed_order = op == "smart_off";
+                return Ok(());
+            }
+            _ => (),
         }
         if op == "forget" {
             self.recent.clear();
@@ -148,14 +225,22 @@ pub fn diagnostics(clear: bool) -> String {
 }
 fn decode(bytes: &[u8]) -> Option<Config> {
     let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    // v0.5.8 had six persistent source IDs. Keep the old order, pins, flags and history.
-    if v.get("order")?.as_array()?.len() == 6 && v.get("enabled")?.as_array()?.len() == 6 {
-        v["order"].as_array_mut()?.push(6.into());
-        v["enabled"].as_array_mut()?.push(true.into());
+    // Validate the old IDs before appending new ones. Never reinterpret a corrupt
+    // preference as a request to send metadata to a newly introduced service.
+    let n = v.get("order")?.as_array()?.len();
+    if !matches!(n, 6 | 7 | 9 | COUNT) || n != v.get("enabled")?.as_array()?.len() {
+        return None;
     }
-    serde_json::from_value::<Config>(v)
-        .ok()
-        .filter(Config::valid)
+    let public = v["enabled"].as_array()?[1..4]
+        .iter()
+        .any(|f| f.as_bool() == Some(true));
+    for i in n..COUNT {
+        v["order"].as_array_mut()?.push(i.into());
+        v["enabled"].as_array_mut()?.push((i == 6 || public).into());
+    }
+    let c = serde_json::from_value::<Config>(v).ok()?;
+    (c.valid() && c.pins.values().all(|i| *i < n) && c.recent.iter().all(|(_, i)| *i < n))
+        .then_some(c)
 }
 fn path() -> std::path::PathBuf {
     storage::cache_dir().with_file_name("sources.json")
@@ -172,15 +257,37 @@ fn closed() -> Config {
     c.enabled = [false; COUNT];
     c
 }
-static CONFIG: LazyLock<Mutex<Config>> = LazyLock::new(|| Mutex::new(load()));
+static CONFIG: LazyLock<Mutex<Config>> = LazyLock::new(|| {
+    let cfg = load();
+    super::community::GLOBAL.enable(cfg.community);
+    Mutex::new(cfg)
+});
 fn update(f: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<(), String> {
     let mut guard = CONFIG.lock().map_err(|_| SAVE)?;
     let mut next = guard.clone();
     f(&mut next)?;
     storage::ensure_dirs();
     atomic(&path(), &serde_json::to_vec(&next).map_err(|_| SAVE)?).map_err(|_| SAVE)?;
+    if guard.community != next.community {
+        super::community::GLOBAL.enable(next.community)
+    }
     *guard = next;
     Ok(())
+}
+pub fn options() -> (bool, bool, bool) {
+    CONFIG
+        .lock()
+        .map(|c| (!c.classic, c.buffer && !c.skip_warm, !c.fixed_order))
+        .unwrap_or_default()
+}
+pub fn sharing() -> bool {
+    LazyLock::force(&CONFIG);
+    super::community::GLOBAL.enabled()
+}
+pub(super) fn preferences(song: &Song) -> (Option<usize>, Option<usize>) {
+    let c = CONFIG.lock().unwrap();
+    let key = song.unique_key();
+    (c.pins.get(&key).copied(), c.last(&key))
 }
 pub fn warming() -> bool {
     CONFIG.lock().is_ok_and(|c| !c.skip_warm)
@@ -194,6 +301,9 @@ pub fn choose(song: &Song, id: Option<usize>) -> Result<(), String> {
     if song.platform == Platform::Local || song.id.is_empty() {
         return Err("本地文件无需切换音源".into());
     }
+    if song.platform == Platform::Open {
+        return Err("开放曲库录音使用原始来源".into());
+    }
     if id.is_some_and(|i| !connected(i)) {
         return Err("请先连接曲库".into());
     }
@@ -203,7 +313,7 @@ pub fn choose(song: &Song, id: Option<usize>) -> Result<(), String> {
 }
 fn connected(i: usize) -> bool {
     match i {
-        0..=3 => true,
+        0..=3 | 7..=9 => true,
         4..=6 => !libraries::address(i - 4).is_empty(),
         _ => false,
     }
@@ -228,6 +338,9 @@ struct Health {
     last_failure: Option<Instant>,
     until: Option<Instant>,
     latency: Option<u128>,
+    play_ms: Option<u64>,
+    ping_ms: Option<u64>,
+    misses: u8,
     note: &'static str,
 }
 impl Health {
@@ -241,6 +354,20 @@ impl Health {
             return;
         }
         self.latency = Some(now.saturating_duration_since(start).as_millis());
+        let ms = now.saturating_duration_since(start).as_millis().min(60000) as u64;
+        match out {
+            Outcome::Success => {
+                let avg = if test {
+                    &mut self.ping_ms
+                } else {
+                    self.misses = 0;
+                    &mut self.play_ms
+                };
+                *avg = Some(avg.map_or(ms, |old| (old * 3 + ms) / 4))
+            }
+            Outcome::NoMatch => self.misses = self.misses.saturating_add(1).min(4),
+            _ => (),
+        }
         if out == Outcome::Failed {
             // Default gateways already have individual backoff. Never suppress the entire group, including its independent fallback.
             let repeated = self
@@ -254,7 +381,11 @@ impl Health {
             }
         } else {
             self.note = if test {
-                "连接正常"
+                if public_index(id).is_some() {
+                    "目录可达"
+                } else {
+                    "连接正常"
+                }
             } else if out == Outcome::NoMatch {
                 "无匹配录音"
             } else {
@@ -286,16 +417,62 @@ pub(super) fn reconnect(index: usize) {
         *h = Health::default()
     }
 }
+// Rank in coarse buckets so small fluctuations keep the user's order. Ping only
+// distinguishes untried sources. A pin and a track's verified winner stay first.
+fn rank(list: &mut [usize], c: &Config, key: &str, h: &[Health; COUNT], now: Instant) {
+    if c.fixed_order {
+        return;
+    }
+    let pinned = c.pins.get(key).copied();
+    let last = c.last(key);
+    list.sort_by_key(|&id| {
+        if Some(id) == pinned {
+            return (0, 0);
+        }
+        if Some(id) == last {
+            return (1, 0);
+        }
+        let a = &h[id];
+        let latency = a
+            .play_ms
+            .unwrap_or_else(|| a.ping_ms.map_or(5000, |n| 2600 + n.min(6000)));
+        let penalty = if a
+            .last_failure
+            .is_some_and(|t| now.saturating_duration_since(t) < super::super::FAILURE_WINDOW)
+        {
+            6000
+        } else {
+            0
+        };
+        let community = if c.community {
+            super::community::GLOBAL.penalty(id, now)
+        } else {
+            0
+        };
+        (
+            2,
+            (latency
+                + penalty
+                + u64::from(a.misses) * 1200
+                + community
+                + super::public_mesh::penalty(id, now))
+                / 250,
+        )
+    });
+}
 pub(super) fn plan(song: &Song) -> (Vec<usize>, bool) {
     let now = Instant::now();
     let ready: [bool; COUNT] = std::array::from_fn(connected);
     let c = CONFIG.lock().unwrap();
     let health = HEALTH.lock().unwrap();
     let key = song.unique_key();
-    let list = c.plan(
+    let mut list = c.plan(
         &key,
-        std::array::from_fn(|i| ready[i] && health[i].remaining(now) == 0),
+        std::array::from_fn(|i| {
+            ready[i] && direct_source(song, i) && health[i].remaining(now) == 0
+        }),
     );
+    rank(&mut list, &c, &key, &health, now);
     let manual = c.pins.get(&key).is_some_and(|i| list.first() == Some(i));
     (list, manual)
 }
@@ -327,7 +504,7 @@ pub fn rows(song: Option<&Song>) -> Vec<Row> {
             } else if !c.enabled[i] {
                 "已停用".into()
             } else {
-                health[i].label(now)
+                health[i].label(now) + &super::community::GLOBAL.label(i, now)
             },
             selected: c.pins.get(&key) == Some(&i),
             last: c.last(&key) == Some(i),
@@ -340,7 +517,7 @@ pub fn probe(i: usize) -> Result<(), String> {
         return Err("请先连接曲库".into());
     }
     let start = Instant::now();
-    let result = if i >= 4 {
+    let result = if (4..=6).contains(&i) {
         libraries::probe(i - 4).map_err(str::to_string)
     } else {
         let c = Client::builder()
@@ -350,11 +527,7 @@ pub fn probe(i: usize) -> Result<(), String> {
             } else {
                 Duration::from_secs(5)
             })
-            .connect_timeout(if i == 0 {
-                super::super::RESOLVE_TIMEOUT
-            } else {
-                Duration::from_secs(3)
-            })
+            .connect_timeout(Duration::from_secs(3))
             .user_agent(concat!(
                 "RustMusic/",
                 env!("CARGO_PKG_VERSION"),
@@ -366,7 +539,11 @@ pub fn probe(i: usize) -> Result<(), String> {
             0 => &super::super::XINGHAI_HOSTS,
             1 => &["https://archive.org/advancedsearch.php"],
             2 => &["https://commons.wikimedia.org/w/api.php"],
-            _ => &["https://api.openverse.org/v1/audio/"],
+            3 => &["https://api.openverse.org/v1/audio/"],
+            7 => &["https://ccmixter.org/api/query?f=json&lic=pd&limit=1"],
+            8 => &["https://data.labs.loc.gov/jukebox/manifest.json"],
+            9 => &["https://carf-coder.github.io/keynata-commons/release/index.json"],
+            _ => return Err(BAD.into()),
         };
         let mut ok = false;
         let mut problems = Vec::new();
@@ -429,7 +606,7 @@ pub fn probe(i: usize) -> Result<(), String> {
             Err(problems.join(" / "))
         }
     };
-    if i >= 4 {
+    if (4..=6).contains(&i) {
         note(
             NAMES[i],
             result
@@ -473,28 +650,50 @@ pub fn command(arg: &serde_json::Value) -> Result<serde_json::Value, String> {
         "auto" => choose(song.as_ref().ok_or(BAD)?, None)?,
         action => change(id, action)?,
     }
-    Ok(serde_json::json!({"rows":rows(song.as_ref()),"warm":warming()}))
+    let (stream, buffer, smart) = options();
+    Ok(
+        serde_json::json!({"rows":rows(song.as_ref()),"warm":warming(),"stream":stream,"buffer":buffer,"smart":smart,"community":sharing()}),
+    )
 }
 
 // A single playback request owns the race. Only its winner is allowed to write audio.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub fn begin() -> u64 {
     super::prewarm::foreground();
-    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    let g = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    super::stream::reset();
+    g
 }
 pub(super) fn current(g: u64) -> bool {
     (cfg!(test) && g == 0) || GENERATION.load(Ordering::SeqCst) == g
 }
 pub(super) struct Work {
-    generation: u64,
+    pub(super) generation: u64,
+    pub(super) flac_only: bool,
+    loaded: AtomicU64,
     stop: AtomicBool,
     transfer: Mutex<bool>,
     limit: Instant,
 }
 impl Work {
+    pub(super) fn progress(&self, n: usize) {
+        if self.generation == 0 {
+            self.loaded.store(n as u64, Ordering::Relaxed)
+        }
+    }
+    pub(super) fn download() -> Self {
+        Self {
+            generation: 0,
+            flac_only: false,
+            loaded: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            transfer: Mutex::new(false),
+            limit: Instant::now() + Duration::from_secs(75),
+        }
+    }
     pub fn active(&self) -> bool {
         !self.stop.load(Ordering::Relaxed)
-            && current(self.generation)
+            && (self.generation == 0 || current(self.generation))
             && Instant::now() < self.limit
     }
     // Avoid holding two large audio buffers on a phone. Metadata lookups may overlap.
@@ -522,14 +721,21 @@ fn schedule<T: Send + 'static>(
     delay: Duration,
     attempt: impl Fn(usize, &Work) -> Answer<T> + Send + Sync + 'static,
     mut report: impl FnMut(usize, Outcome, Instant),
+    mut progress: impl FnMut(u64),
 ) -> Result<(usize, T), String> {
     let attempt = Arc::new(attempt);
     let (tx, rx) = mpsc::channel();
     let mut pending = plan.iter().copied().peekable();
     let mut active = Vec::new();
     let mut next = Instant::now();
-    let mut reason = None;
+    let mut reasons = failures::Reasons::default();
+    let mut last = 0;
     while work.active() {
+        let loaded = work.loaded.load(Ordering::Relaxed);
+        if loaded >= last + 256 * 1024 {
+            progress(loaded);
+            last = loaded
+        }
         let now = Instant::now();
         if active.len() < 2
             && (active.is_empty() || now >= next && work.transfer.try_lock().is_ok_and(|g| !*g))
@@ -582,22 +788,14 @@ fn schedule<T: Send + 'static>(
                 Err(Problem(out, msg)) => {
                     note(NAMES[id], &msg);
                     report(id, out, start);
-                    if reason.is_none()
-                        || id == 0
-                        || out == Outcome::Failed
-                            && reason
-                                .as_ref()
-                                .is_some_and(|(old, _)| *old == Outcome::NoMatch)
-                    {
-                        reason = Some((out, format!("{} · {}", NAMES[id], msg)));
-                    }
+                    reasons.record(id, out, &msg);
                     next = Instant::now();
                 }
             }
         }
     }
     work.stop.store(true, Ordering::Release);
-    if !current(work.generation) {
+    if work.generation != 0 && !current(work.generation) {
         return Err("已切换歌曲".into());
     }
     if !active.is_empty() {
@@ -605,11 +803,33 @@ fn schedule<T: Send + 'static>(
             report(i, Outcome::Failed, Instant::now())
         }
         note("调度", "音源请求超时");
-        return Err("音源请求超时".into());
+        return Err(reasons.finish(true));
     }
-    Err(reason
-        .map(|(_, e)| e)
-        .unwrap_or_else(|| "暂无可用音源，请在设置中启用或测试音源".into()))
+    Err(reasons.finish(false))
+}
+pub(super) fn download(
+    plan: &[usize],
+    manual: bool,
+    flac: bool,
+    progress: impl FnMut(u64),
+    attempt: impl Fn(usize, &Work) -> Answer<Vec<u8>> + Send + Sync + 'static,
+) -> Result<Vec<u8>, String> {
+    let mut work = Work::download();
+    work.flac_only = flac;
+    work.limit = Instant::now() + Duration::from_secs(180);
+    let (_, bytes) = schedule(
+        plan,
+        Arc::new(work),
+        if manual {
+            Duration::from_secs(8)
+        } else {
+            HEDGE
+        },
+        attempt,
+        |id, out, start| super::public_mesh::record(id, out, start, Instant::now()),
+        progress,
+    )?;
+    Ok(bytes)
 }
 pub(super) fn race<T: Send + 'static>(
     plan: &[usize],
@@ -619,6 +839,8 @@ pub(super) fn race<T: Send + 'static>(
 ) -> Result<(usize, T), String> {
     let work = Arc::new(Work {
         generation,
+        flac_only: false,
+        loaded: AtomicU64::new(0),
         stop: AtomicBool::new(false),
         transfer: Mutex::new(false),
         limit: Instant::now() + Duration::from_secs(55),
@@ -632,13 +854,56 @@ pub(super) fn race<T: Send + 'static>(
             HEDGE
         },
         attempt,
-        |id, out, start| HEALTH.lock().unwrap()[id].record(id, out, start, Instant::now(), false),
+        |id, out, start| {
+            let now = Instant::now();
+            let ready = if out == Outcome::Success {
+                super::stream::ready_time(generation).unwrap_or(now)
+            } else {
+                now
+            };
+            HEALTH.lock().unwrap()[id].record(id, out, start, ready, false);
+            super::public_mesh::record(id, out, start, ready);
+            super::community::GLOBAL.record(id, out, start, ready)
+        },
+        |_| {},
     )
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    #[test]
+    fn speed_order_respects_user_and_success() {
+        let mut c = Config::new([true; 3]);
+        let now = Instant::now();
+        let mut h: [Health; COUNT] = std::array::from_fn(|_| Health::default());
+        for (i, ms) in [(0, 1000), (1, 3400), (2, 210), (3, 200)] {
+            h[i].record(
+                i,
+                Outcome::Success,
+                now - Duration::from_millis(ms),
+                now,
+                false,
+            )
+        }
+        let plan = |config: &Config, health: &[Health; COUNT]| {
+            let mut list = config.plan("a", [true; COUNT]);
+            rank(&mut list, config, "a", health, now);
+            list
+        };
+        assert_eq!(plan(&c, &h)[..4], [2, 3, 0, 1]);
+        h[2].record(2, Outcome::Failed, now, now, false);
+        assert_eq!(plan(&c, &h)[0], 3);
+        c.choose("a", Some(1)).unwrap();
+        c.remember("a", 4);
+        assert_eq!(plan(&c, &h)[..3], [1, 4, 3]);
+        c.edit(0, "smart_off").unwrap();
+        assert_eq!(plan(&c, &h)[..4], [1, 4, 0, 2]);
+        c.edit(0, "buffer_on").unwrap();
+        assert!(c.buffer && !c.skip_warm);
+        c.edit(0, "warm_off").unwrap();
+        assert!(!c.buffer);
+    }
     #[test]
     fn preferences_migrate_and_persist() {
         let mut config = Config::new([false, true, false]);
@@ -651,28 +916,74 @@ pub(super) mod tests {
         );
         config.edit(0, "warm_on").unwrap();
         assert!(!config.skip_warm);
-        assert_eq!(config.plan("a", [true; COUNT]), [0, 2, 4, 5, 6]);
+        assert_eq!(config.plan("a", [true; COUNT]), [0, 2, 4, 5, 6, 7, 8, 9]);
         config.edit(2, "up").unwrap();
         config.edit(2, "up").unwrap();
         config.remember("a", 5);
         config.choose("a", Some(4)).unwrap();
         let mut c: Config = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(c.valid());
-        assert_eq!(c.plan("a", [true; COUNT]), [4, 5, 2, 0, 6]);
-        assert_eq!(c.plan("b", [true; COUNT]), [2, 0, 4, 5, 6]);
+        assert_eq!(c.plan("a", [true; COUNT]), [4, 5, 2, 0, 6, 7, 8, 9]);
+        assert_eq!(c.plan("b", [true; COUNT]), [2, 0, 4, 5, 6, 7, 8, 9]);
         c.edit(4, "disable").unwrap();
-        assert_eq!(c.plan("a", [true; COUNT]), [5, 2, 0, 6]);
+        assert_eq!(c.plan("a", [true; COUNT]), [5, 2, 0, 6, 7, 8, 9]);
         assert!(c.choose("a", Some(1)).is_err());
         c.choose("a", None).unwrap();
-        assert_eq!(c.plan("a", [true; COUNT]), [2, 0, 5, 6]);
+        assert_eq!(c.plan("a", [true; COUNT]), [2, 0, 5, 6, 7, 8, 9]);
         c.order[1] = c.order[0];
         assert!(!c.valid());
+    }
+
+    #[test]
+    fn migration_keeps_existing_order_privacy_and_warm_preferences() {
+        let mut v = serde_json::json!({"order":[1,0,2,3,4,5,6],"enabled":[true,true,true,true,false,false,false],"pins":{"song":3},"recent":[["other",2]],"skip_warm":false});
+        let get = |v: &serde_json::Value| decode(&serde_json::to_vec(v).unwrap());
+        let c = get(&v).unwrap();
+        assert!(!c.skip_warm);
+        assert_eq!(c.plan("x", [true; COUNT]), [1, 0, 2, 3, 7, 8, 9]);
+        assert_eq!(c.pins["song"], 3);
+        assert_eq!(c.last("other"), Some(2));
+        v["enabled"] = serde_json::json!([true, false, false, false, true, true, true]);
+        assert_eq!(get(&v).unwrap().plan("x", [true; COUNT]), [0, 4, 5, 6]);
+        v["pins"]["song"] = 7.into();
+        assert!(get(&v).is_none());
+    }
+    #[test]
+    fn public_ids_do_not_overlap_private_libraries() {
+        assert_eq!(
+            ORDER.map(public_index),
+            [
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                None,
+                None,
+                None,
+                Some(3),
+                Some(4),
+                Some(5)
+            ]
+        );
+        let mut song = super::super::tests::song();
+        song.platform = Platform::Open;
+        for (name, id) in [
+            ("mix-71509", 7),
+            ("loc-33811", 8),
+            ("key-classical_duo_24000", 9),
+            ("other", COUNT),
+        ] {
+            song.id = name.into();
+            for i in ORDER {
+                assert_eq!(direct_source(&song, i), id == i);
+            }
+        }
     }
     #[test]
     fn migrate_six_sources() {
         let v = serde_json::json!({"order":[3,0,1,2,4,5],"enabled":[true,false,true,true,false,false],"pins":{"song":3},"recent":[["song",2]]});
         let c = decode(&serde_json::to_vec(&v).unwrap()).unwrap();
-        assert_eq!(c.plan("song", [true; COUNT]), [3, 2, 0, 6]);
+        assert_eq!(c.plan("song", [true; COUNT]), [3, 2, 0, 6, 7, 8, 9]);
         assert_eq!(c.last("song"), Some(2));
     }
     #[test]
@@ -706,10 +1017,83 @@ pub(super) mod tests {
     pub(in super::super) fn work() -> Arc<Work> {
         Arc::new(Work {
             generation: 0,
+            flac_only: false,
+            loaded: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             transfer: Mutex::new(false),
             limit: Instant::now() + Duration::from_secs(3),
         })
+    }
+    #[test]
+    fn stalled_headers_and_partial_body_do_not_claim_a_stream() {
+        use super::super::{receive, stream, tests::wav, ResolvedAudio};
+        use std::io::{Read, Write};
+        for prefix in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let a = ResolvedAudio {
+                url: format!("http://{}/silent.wav", listener.local_addr().unwrap()),
+                via: "mock".into(),
+                format: "wav".into(),
+            };
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap();
+            let (hold, release) = mpsc::channel::<()>();
+            let (signal, connected) = mpsc::sync_channel(1);
+            let started = Instant::now();
+            let server = std::thread::spawn(move || {
+                let mut conn = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert!(conn.read(&mut [0u8; 2048]).unwrap() > 0);
+                if prefix {
+                    conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 96044\r\n\r\nRIFF").unwrap();
+                }
+                signal.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(4));
+            });
+            let w = work();
+            let result = schedule(
+                &[0, 1],
+                w.clone(),
+                HEDGE,
+                move |i, w| {
+                    if i == 0 {
+                        let _ = receive(&client, &a, 6, Some(w));
+                        return Err(Problem::cancelled());
+                    }
+                    let mut lock = w.acquire().ok_or_else(Problem::cancelled)?;
+                    let bytes = stream::validate(wav(6), 6, Some(w))
+                        .map_err(Problem::failed)?
+                        .0;
+                    *lock = true;
+                    Ok(bytes)
+                },
+                |_, _, _| {},
+                |_| {},
+            );
+            let elapsed = started.elapsed();
+            let _ = hold.send(());
+            server.join().unwrap();
+            assert!(connected.try_recv().is_ok());
+            let (id, bytes) = result.unwrap();
+            assert_eq!(id, 1);
+            assert_eq!(bytes, wav(6));
+            assert!(w.acquire().is_none());
+            eprintln!(
+                "slow prefix={prefix} verified fallback after {}ms",
+                elapsed.as_millis()
+            );
+        }
     }
     #[test]
     fn slow_first_hedges_then_stops() {
@@ -729,6 +1113,7 @@ pub(super) mod tests {
                 Ok(i)
             },
             |_, _, _| {},
+            |_| {},
         )
         .unwrap();
         assert_eq!(id, 1);
@@ -750,10 +1135,48 @@ pub(super) mod tests {
                     .map_err(Problem::failed)
             },
             |i, _, _| events.push(i),
+            |_| {},
         )
         .unwrap();
         assert_eq!(id, 2);
         assert_eq!(events, [3, 1, 2]);
+    }
+
+    #[test]
+    fn download_stays_independent_and_rejects_preview_before_fallback() {
+        let mut sizes = Vec::new();
+        let data = download(
+            &[0, 1],
+            false,
+            false,
+            |n| sizes.push(n),
+            |i, w| {
+                assert_eq!(w.generation, 0);
+                assert!(!w.flac_only);
+                let mut permit = w.acquire().unwrap();
+                let n = if i == 0 { 11 } else { 43 };
+                let bytes = super::super::tests::wav(n);
+                w.progress(bytes.len());
+                let (data, _) =
+                    super::super::stream::validate(bytes, 43, Some(w)).map_err(Problem::failed)?;
+                *permit = true;
+                Ok(data)
+            },
+        )
+        .unwrap();
+        assert_eq!(data, super::super::tests::wav(43));
+        let error = download(
+            &[0],
+            false,
+            true,
+            |_| {},
+            |_, w| {
+                assert!(w.flac_only);
+                Err(Problem::failed("未提供 FLAC 原文件"))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("FLAC"));
     }
     #[test]
     fn validated_winner_blocks_duplicate_transfer() {
@@ -773,7 +1196,8 @@ pub(super) mod tests {
                 w,
                 HEDGE,
                 |_, _| panic!("unexpected worker"),
-                |_, _, _| {}
+                |_, _, _| {},
+                |_| {}
             )
             .is_err())
         }

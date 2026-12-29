@@ -107,9 +107,7 @@ impl Library {
         let idx = match op {
             "prev" => (self.index + n - 1) % n,
             "complete" if self.mode == 1 => self.index,
-            _ if self.mode == 2 && n > 1 => {
-                self.upcoming.shuffled(self.index, n)
-            }
+            _ if self.mode == 2 && n > 1 => self.upcoming.shuffled(self.index, n),
             _ => (self.index + 1) % n,
         };
         self.upcoming = Default::default();
@@ -144,27 +142,48 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
         "x86_64" => "x86_64",
         _ => "unknown",
     };
-    if op == "device_abi" { return Ok(json!({"abi":abi})); }
-    if op == "check_update" { return updates::check(abi,idx as u64); }
-    if op == "source_begin" { return Ok(json!({"request":resolver::sources::begin()})); }
-    if op == "sources" { return resolver::sources::command(arg); }
-    if op=="library_address" {return Ok(json!({"url":resolver::libraries::address(idx)}))}
-    if op=="library_restore" || op=="library_test" {
-        let url=arg["url"].as_str().unwrap_or("");
-        if op=="library_test" {resolver::libraries::test(idx,url,key)?;}else{resolver::libraries::connect(idx,url,key,false)?;}
-        return Ok(json!({"ok":true}))
+    if op == "device_abi" {
+        return Ok(json!({"abi":abi}));
+    }
+    if op == "check_update" {
+        return updates::check(abi, idx as u64);
+    }
+    if op == "source_begin" {
+        return Ok(json!({"request":resolver::sources::begin()}));
+    }
+    if op == "peer" {
+        return resolver::peer::command(arg);
+    }
+    if op == "stream" {
+        return Ok(resolver::stream::info(arg["request"].as_u64().unwrap_or(0)));
+    }
+    if op == "sources" {
+        return resolver::sources::command(arg);
+    }
+    if op == "library_address" {
+        return Ok(json!({"url":resolver::libraries::address(idx)}));
+    }
+    if op == "library_restore" || op == "library_test" {
+        let url = arg["url"].as_str().unwrap_or("");
+        if op == "library_test" {
+            resolver::libraries::test(idx, url, key)?;
+        } else {
+            resolver::libraries::connect(idx, url, key, false)?;
+        }
+        return Ok(json!({"ok":true}));
     }
     let db = LIBRARY.get_or_init(|| Mutex::new(Library::load()));
     let lock = || db.lock().unwrap_or_else(|e| e.into_inner());
     match op {
-        "export"=>return export::run(arg),
+        "export" => return export::run(arg),
         "search" => {
             let filter = [
                 SearchFilter::All,
                 SearchFilter::Kuwo,
                 SearchFilter::QQ,
                 SearchFilter::Netease,
-            ][idx.min(3)];
+                SearchFilter::Open,
+            ][idx.min(4)];
             let result = search::search_all(key, filter, 25);
             let count = result.len();
             lock().results = result;
@@ -181,12 +200,15 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
         }
         "audio" | "lyrics" | "art" => {
             let song: Song = serde_json::from_value(arg.clone()).map_err(|_| "无效曲目")?;
-            if song.platform == Platform::Local {
+            if song.platform == Platform::Local && !song.id.starts_with("peer://") {
                 return if op == "audio" && song.id.starts_with("content://") {
                     Ok(json!({"uri":song.id}))
                 } else {
                     Ok(json!({}))
                 };
+            }
+            if song.platform == Platform::Local && op != "audio" {
+                return Ok(json!({}));
             }
             if op == "lyrics" {
                 let lines=resolver::fetch_lyrics(&song).into_iter().map(|l|json!({"ms":(l.time_secs*1000.)as i64,"text":l.text,"sub":l.translation})).collect::<Vec<_>>();
@@ -197,12 +219,16 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                 return Ok(json!({"path":path}));
             }
             let quality = [Quality::Q128k, Quality::Q320k, Quality::Flac][lock().quality.min(2)];
-            let local = if arg["skipLocal"]==true{vec![]}else{lock().local.clone()};
+            let local = if arg["skipLocal"] == true {
+                vec![]
+            } else {
+                lock().local.clone()
+            };
             let request = arg["request"].as_u64().ok_or("无效播放请求")?;
-            let (path, via) = resolver::fetch_with_library(&song,quality,&local,request)?;
+            let (path, via) = resolver::fetch_with_library(&song, quality, &local, request)?;
             let limit = lock().limit;
             storage::maintain_cache(limit, Some(&song));
-            return Ok(json!({"uri":path,"via":via}));
+            return Ok(json!({"uri":path,"via":via,"stream":resolver::stream::id(request)}));
         }
         "cache" => return Ok(json!({"size":storage::format_bytes(storage::cache_total_bytes())})),
         "clear" => {
@@ -218,8 +244,14 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
             if l.mode != 1 {
                 let q = [Quality::Q128k, Quality::Q320k, Quality::Flac][l.quality.min(2)];
                 let list = &mut *l;
-                list.upcoming.tick(&list.queue, list.index, list.mode == 2, q,
-                    arg["pos"].as_u64().unwrap_or(0), arg["total"].as_u64().unwrap_or(0));
+                list.upcoming.tick(
+                    &list.queue,
+                    list.index,
+                    list.mode == 2,
+                    q,
+                    arg["pos"].as_u64().unwrap_or(0),
+                    arg["total"].as_u64().unwrap_or(0),
+                );
             }
             return Ok(json!({}));
         }
@@ -242,6 +274,16 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
                     duration_secs: item["duration"].as_u64().unwrap_or(0) / 1000,
                 });
             }
+        }
+        "peer_play" => {
+            let peers = resolver::peer::listing();
+            let index = peers
+                .iter()
+                .position(|s| s.id == key)
+                .ok_or("共享曲目已不可用")?;
+            l.queue = peers;
+            l.upcoming = Default::default();
+            l.index = index;
         }
         "play" => {
             if idx >= l.list(key).len() {
@@ -297,9 +339,12 @@ fn call(op: &str, arg: &Value) -> Result<Value, String> {
         }
         "dark" => l.dark = !l.dark,
         "translate" => l.translate = !l.translate,
-        "download_format"=>l.download_format=idx.min(1),
-        "download_quality"=>l.download_quality=idx.min(3),
-        "quality" => { l.quality = idx.min(2); resolver::prewarm::cancel(); }
+        "download_format" => l.download_format = idx.min(1),
+        "download_quality" => l.download_quality = idx.min(3),
+        "quality" => {
+            l.quality = idx.min(2);
+            resolver::prewarm::cancel();
+        }
         "limit" => {
             l.limit = idx.min(1024) as u32;
             storage::maintain_cache(l.limit, l.song());
@@ -332,6 +377,48 @@ pub extern "system" fn Java_music_rust_beta_Core_invoke(
         .unwrap_or(std::ptr::null_mut())
 }
 #[test]
+fn open_catalogue_bridge() {
+    let root = std::env::temp_dir().join(format!("rustmusic-android-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let call = |op: &str, arg: Value| call(op, &arg).unwrap();
+    call("init", json!({"key":root}));
+    let rows = call("sources", json!({}));
+    let items = rows["rows"].as_array().unwrap();
+    assert_eq!(items.len(), resolver::sources::COUNT);
+    for (i, name) in [
+        (7, "ccMixter"),
+        (8, "National Jukebox"),
+        (9, "Keynata Commons"),
+    ] {
+        assert_eq!(items[i]["name"], name);
+        assert_eq!(items[i]["connected"], true);
+    }
+    for i in [7, 9] {
+        assert_eq!(
+            call("sources", json!({"action":"disable","i":i}))["rows"][i as usize]["enabled"],
+            false
+        );
+    }
+    let found = call("search", json!({"key":"waiting smith","i":4}));
+    assert!(found["count"].as_u64().unwrap() > 0);
+    assert!(LIBRARY
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .results
+        .iter()
+        .any(|s| s.platform == Platform::Open && s.id == "loc-33811"));
+    for i in [7, 9] {
+        call("sources", json!({"action":"enable","i":i}));
+    }
+    fs::remove_file(root.join("sources.json")).unwrap();
+    fs::remove_dir(root.join("cache")).unwrap();
+    fs::remove_dir(root.join("covers")).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn playback_modes() {
     let song = Song {
         platform: Platform::Local,
@@ -356,4 +443,38 @@ fn playback_modes() {
     l.mode = 2;
     l.step("next");
     assert_eq!(l.index, 1);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_music_rust_beta_Core_readStream(
+    env: JNIEnv,
+    _: JClass,
+    id: i64,
+    offset: i64,
+    dest: jni::objects::JByteArray,
+    start: i32,
+    len: i32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if id <= 0 || offset < 0 || len < 0 || start < 0 {
+            return -1;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let mut bytes = vec![0u8; len.min(65536) as usize];
+        match resolver::stream::read_at(id as u64, offset as u64, &mut bytes, true) {
+            Ok(n) if n > 0 => {
+                let signed: Vec<i8> = bytes[..n].iter().map(|&b| b as i8).collect();
+                if env.set_byte_array_region(&dest, start, &signed).is_ok() {
+                    n as i32
+                } else {
+                    -1
+                }
+            }
+            Ok(_) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
 }

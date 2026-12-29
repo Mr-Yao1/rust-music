@@ -101,3 +101,35 @@ fn dpapi_roundtrip() {
     assert_ne!(raw.as_slice(), protected);
     assert_eq!(seal(&protected, false).unwrap(), raw);
 }
+
+/// Keep the peer identity separate from user-editable settings. An unreadable
+/// existing key is never silently rotated (all device pins would be lost).
+pub fn unlock_peer() -> Result<(), String> {
+    use ring::rand::SecureRandom;
+    use zeroize::Zeroizing;
+    const ERROR: &str = "无法解锁本机设备密钥，请检查 Windows 账户与目录权限";
+    let file = storage::app_dir().join("peer-identity.dpapi");
+    let mut key = Zeroizing::new([0u8; 32]);
+    match fs::read(&file) {
+        Ok(data) => {
+            let raw = Zeroizing::new(seal(&data, false).map_err(|_| ERROR)?);
+            if raw.len() != key.len() {
+                return Err(ERROR.into());
+            }
+            key.copy_from_slice(&raw);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ring::rand::SystemRandom::new()
+                .fill(&mut *key)
+                .map_err(|_| ERROR)?;
+            let sealed = seal(&*key, true).map_err(|_| ERROR)?;
+            storage::ensure_dirs();
+            let temp = file.with_extension("new");
+            fs::write(&temp, &sealed)
+                .and_then(|_| fs::rename(&temp, &file))
+                .map_err(|_| ERROR)?;
+        }
+        _ => return Err(ERROR.into()),
+    }
+    crate::resolver::peer::unlock(*key)
+}

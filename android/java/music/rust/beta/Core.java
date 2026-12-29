@@ -6,6 +6,7 @@ import java.util.concurrent.*;
 
 final class Core {
  static { System.loadLibrary("rustmusic"); }
+ static native int readStream(long id,long offset,byte[] dst,int start,int count);
  private static native String invoke(String body);
  static final ExecutorService io=Executors.newFixedThreadPool(4);
  static final ExecutorService audio=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(1),new ThreadPoolExecutor.DiscardOldestPolicy());

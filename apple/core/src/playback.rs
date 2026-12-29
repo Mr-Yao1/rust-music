@@ -1,7 +1,7 @@
 // Shared playback policy. Keep the standalone Android and Apple source bundles in sync.
 use super::{
-    http_client, request_xinghai, resolve_kuwo_anti, search_kuwo, search_netease, storage, Client,
-    Issue, Platform, Quality, ResolvedAudio, Song,
+    request_xinghai, resolve_kuwo_anti, storage, Client, Issue, Platform, Quality, ResolvedAudio,
+    Song,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,20 +60,77 @@ fn score(a: &Song, b: &Song) -> Option<u64> {
     Some(if album { 10 } else { 5 } - d)
 }
 fn candidate(song: &Song, dest: Platform) -> Option<Song> {
-    if song.platform == dest {
-        return Some(song.clone());
+    crate::search::matched_candidate(song, dest, score)
+}
+
+fn catalog_order(song: &Song) -> [Platform; 2] {
+    let mut order = [Platform::Kuwo, Platform::Netease];
+    let alt = song.platform == Platform::Netease
+        || (song.platform == Platform::QQ && public_mesh::prefer_alt_catalog());
+    if alt {
+        order.reverse()
     }
-    let q = format!("{} {}", song.title, song.artist);
-    let songs = match dest {
-        Platform::Kuwo => search_kuwo(&q, 10),
-        Platform::Netease => search_netease(&q, 10),
-        _ => return None,
-    };
-    songs
-        .into_iter()
-        .filter_map(|s| Some((score(song, &s)?, s)))
-        .max_by_key(|v| v.0)
-        .map(|v| v.1)
+    if song.platform == Platform::QQ
+        && crate::search::cached_candidate(song, order[0], score).is_none()
+        && crate::search::cached_candidate(song, order[1], score).is_some()
+    {
+        order.reverse();
+    }
+    order
+}
+
+// Only for tracks which require a cross-catalogue match on BOTH routes.
+// Stagger metadata searches, never the authenticated playback requests.
+// A slow first search must not block a usable second match or a track change.
+fn cross_lookup<T>(
+    order: [Platform; 2],
+    active: &dyn Fn() -> bool,
+    lookup: impl Fn(Platform) -> Option<Song> + Send + Sync + 'static,
+    mut use_candidate: impl FnMut(&Song) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    use std::sync::{mpsc, Arc};
+    let (tx, rx) = mpsc::channel();
+    let lookup = Arc::new(lookup);
+    let mut pending = 0;
+    let mut todo = order.into_iter();
+    let mut next = Instant::now();
+    while active() {
+        if (pending == 0 || Instant::now() >= next) && todo.len() != 0 {
+            let dest = todo.next().unwrap();
+            let send = tx.clone();
+            let find = lookup.clone();
+            if std::thread::Builder::new()
+                .name("match-catalog".into())
+                .spawn(move || {
+                    let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find(dest)))
+                        .unwrap_or_default();
+                    let _ = send.send(hit);
+                })
+                .is_err()
+            {
+                if let Some(s) = lookup(dest) {
+                    if let Some(v) = use_candidate(&s)? {
+                        return Ok(Some(v));
+                    }
+                }
+                continue;
+            }
+            pending += 1;
+            next = Instant::now() + Duration::from_millis(400);
+        }
+        if pending == 0 {
+            return Ok(None);
+        }
+        if let Ok(hit) = rx.recv_timeout(Duration::from_millis(40)) {
+            pending -= 1;
+            if let Some(s) = hit.filter(|_| active()) {
+                if let Some(v) = use_candidate(&s)? {
+                    return Ok(Some(v));
+                }
+            }
+        }
+    }
+    Err("已切换歌曲".into())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -138,9 +195,10 @@ fn valid_choice(target: &Song, s: &Song) -> bool {
 fn routes<T>(
     song: &Song,
     preferred: Option<&Verified>,
+    active: &dyn Fn() -> bool,
     mut attempt: impl FnMut(&Song, Route) -> Result<Option<T>, String>,
 ) -> Result<Option<T>, String> {
-    if song.platform == Platform::Local {
+    if matches!(song.platform, Platform::Local | Platform::Open) {
         return Ok(None);
     }
     let mut tried = Vec::new();
@@ -156,44 +214,39 @@ fn routes<T>(
             return Ok(Some(result));
         }
     }
-    let order = if song.platform == Platform::Netease {
-        [Platform::Netease, Platform::Kuwo]
-    } else {
-        [Platform::Kuwo, Platform::Netease]
-    };
-    for dest in order {
-        let Some(s) = candidate(song, dest) else {
-            continue;
-        };
-        if let Some(result) = run(&s, Route::Primary)? {
+    let order = catalog_order(song);
+    let mut use_candidate = |s: &Song| {
+        if let Some(result) = run(s, Route::Primary)? {
             return Ok(Some(result));
         }
-        if dest == Platform::Kuwo {
-            if let Some(result) = run(&s, Route::Secondary)? {
-                return Ok(Some(result));
+        if s.platform == Platform::Kuwo {
+            return run(s, Route::Secondary);
+        }
+        Ok(None)
+    };
+    if song.platform == Platform::QQ
+        && crate::search::cached_candidate(song, order[0], score).is_none()
+    {
+        let s = song.clone();
+        return cross_lookup(
+            order,
+            active,
+            move |dest| candidate(&s, dest),
+            use_candidate,
+        );
+    }
+    for dest in order {
+        if !active() {
+            return Err("已切换歌曲".into());
+        }
+        if let Some(s) = candidate(song, dest) {
+            if let Some(v) = use_candidate(&s)? {
+                return Ok(Some(v));
             }
         }
     }
     Ok(None)
 }
-#[allow(dead_code)]
-pub(crate) fn resolve_url_for_song(
-    client: &Client,
-    song: &Song,
-    q: Quality,
-) -> Option<ResolvedAudio> {
-    let mut pass = super::GatewayPass::new(&|| true);
-    routes(song, None, |s, r| {
-        match resolve(client, s, q, r, &mut pass) {
-            Ok(v) => Ok(Some(v)),
-            Err(e @ (Issue::Restricted | Issue::Http(429))) => Err(e.message()),
-            Err(_) => Ok(None),
-        }
-    })
-    .ok()
-    .flatten()
-}
-
 const MAX: u64 = 160 * 1024 * 1024;
 fn inspect(bytes: Vec<u8>, expected: u64) -> Result<(Vec<u8>, &'static str), String> {
     let pcm = cfg!(target_vendor = "apple") && bytes.starts_with(b"OggS");
@@ -297,13 +350,18 @@ fn inspect_with_pcm(
         || ext != "mp3" && declared.is_some_and(|n| n as f64 > seconds + 1.0)
         || (expected == 0 && seconds < 31.0)
     {
+        if expected > 0 && seconds <= 60.0 && 2.0 * seconds < expected as f64 {
+            return Err(format!(
+                "仅收到短片段（{seconds:.2} 秒，预期 {expected} 秒），可能为试听或传输中断"
+            ));
+        }
         let expected = if expected > 0 {
             format!("，预期 {expected} 秒")
         } else {
             String::new()
         };
         return Err(format!(
-            "音频时长不符，收到 {seconds:.2} 秒{expected}，可能为试听片段或传输不完整"
+            "音频时长不符，收到 {seconds:.2} 秒{expected}，可能是其他版本或传输不完整"
         ));
     }
     drop(stream);
@@ -321,7 +379,12 @@ enum Failure {
     Invalid(String),
     Denied,
 }
-fn receive(client: &Client, a: &ResolvedAudio) -> Result<Vec<u8>, Failure> {
+fn receive<'w>(
+    client: &Client,
+    a: &ResolvedAudio,
+    expected: u64,
+    work: Option<&'w sources::Work>,
+) -> Result<stream::Transfer<'w>, Failure> {
     let response = client.get(&a.url).send().map_err(|_| Failure::Transient)?;
     let status = response.status();
     if matches!(status.as_u16(), 401 | 403 | 429) {
@@ -334,21 +397,7 @@ fn receive(client: &Client, a: &ResolvedAudio) -> Result<Vec<u8>, Failure> {
         return Err(Failure::Invalid(format!("音频响应异常 ({status})")));
     }
     let size = response.content_length();
-    if size.is_some_and(|n| n > MAX) {
-        return Err(Failure::Invalid("文件超过 160 MB".into()));
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Failure::Transient)?;
-    if bytes.len() as u64 > MAX {
-        return Err(Failure::Invalid("文件超过 160 MB".into()));
-    }
-    if size.is_some_and(|n| n != bytes.len() as u64) {
-        return Err(Failure::Transient);
-    }
-    Ok(bytes)
+    stream::incoming(response, size, vec![], expected, work)
 }
 fn fingerprint(bytes: &[u8]) -> Vec<u8> {
     ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -371,10 +420,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     result
 }
-fn retry(
-    start: Instant,
-    mut run: impl FnMut() -> Result<Vec<u8>, Failure>,
-) -> Result<Vec<u8>, Failure> {
+fn retry<T>(start: Instant, mut run: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
     let first = run();
     if matches!(first, Err(Failure::Transient)) && start.elapsed().as_secs() < 30 {
         std::thread::sleep(Duration::from_millis(300));
@@ -382,8 +428,13 @@ fn retry(
     }
     first
 }
-static API: std::sync::LazyLock<Client> =
-    std::sync::LazyLock::new(|| http_client(super::RESOLVE_TIMEOUT.as_secs()));
+static API: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+    crate::search::http_with_connect_timeout(super::RESOLVE_TIMEOUT.as_secs(), 3)
+});
+static PLAY_MEDIA: std::sync::LazyLock<Client> =
+    std::sync::LazyLock::new(|| crate::search::http_with_connect_timeout(45, 5));
+static DOWNLOAD_MEDIA: std::sync::LazyLock<Client> =
+    std::sync::LazyLock::new(|| crate::search::http_with_connect_timeout(180, 5));
 fn obtain(
     song: &Song,
     q: Quality,
@@ -396,16 +447,20 @@ fn obtain(
     let api = API.clone();
     let active = || work.is_none_or(sources::Work::active);
     let mut pass = super::GatewayPass::new(&active);
-    let media = http_client(45);
-    if let Some(w) = work {
-        if let Some(hit) = prewarm::consume(song, q, w, &media)? {
+    let media: &Client = if work.is_some_and(|w| w.generation == 0) {
+        &DOWNLOAD_MEDIA
+    } else {
+        &PLAY_MEDIA
+    };
+    if let Some(w) = work.filter(|w| w.generation != 0) {
+        if let Some(hit) = prewarm::consume(song, q, w, media)? {
             return Ok(hit);
         }
     }
     let start = Instant::now();
     let mut error = None;
     let mut issue = Issue::Missing;
-    let result = routes(song, preferred, |s, r| {
+    let result = routes(song, preferred, &active, |s, r| {
         if work.is_some_and(|w| !w.active()) {
             return Err("已切换歌曲".into());
         }
@@ -417,25 +472,51 @@ fn obtain(
         } else {
             "默认通道 A"
         };
-        let a = match resolve(&api, s, q, r, &mut pass) {
+        let began = Instant::now();
+        let resolved = resolve(&api, s, q, r, &mut pass);
+        if !active() {
+            return Err("已切换歌曲".into());
+        }
+        if r == Route::Primary && pass.attempted() {
+            let outcome = match &resolved {
+                Ok(_) => Outcome::Success,
+                Err(e) if e.transient() => Outcome::Failed,
+                _ => Outcome::Neutral,
+            };
+            public_mesh::catalog_sample(s.platform, outcome, began);
+        }
+        let a = match resolved {
             Ok(v) => v,
             Err(e @ (Issue::Restricted | Issue::Http(429) | Issue::Storage)) => {
                 neutral = matches!(e, Issue::Restricted | Issue::Storage);
                 return Err(e.message());
             }
             Err(e) => {
-                sources::note(label, &e.message());
+                sources::note(
+                    label,
+                    &format!("{} · {} ms", e.message(), began.elapsed().as_millis()),
+                );
                 if e != Issue::Missing {
                     issue = e;
                 }
                 return Ok(None);
             }
         };
-        let mut permit = match work {
-            Some(w) => Some(w.acquire().ok_or("已切换歌曲")?),
-            None => None,
-        };
-        let bytes = match retry(start, || receive(&media, &a)) {
+        sources::note(
+            label,
+            &format!(
+                "取得地址 · 本次解析 {} ms · 含匹配共 {} ms",
+                began.elapsed().as_millis(),
+                start.elapsed().as_millis()
+            ),
+        );
+        let transfer_start = Instant::now();
+        let (bytes, mut permit) = match retry(start, || {
+            if !active() {
+                return Err(Failure::Invalid("已切换歌曲".into()));
+            }
+            receive(media, &a, song.duration_secs, work)
+        }) {
             Ok(b) => b,
             Err(Failure::Denied) => {
                 neutral = true;
@@ -450,23 +531,33 @@ fn obtain(
                 return Ok(None);
             }
         };
+        sources::note(
+            label,
+            &format!("接收完成 · {} ms", transfer_start.elapsed().as_millis()),
+        );
         let expected = if song.duration_secs > 0 {
             song.duration_secs
         } else {
             s.duration_secs
         };
-        let (bytes, ext) = match inspect(bytes, expected) {
+        let (bytes, ext) = match stream::validate(bytes, expected, work) {
             Ok(v) => v,
             Err(e) => {
                 sources::note(label, &e);
-                if e.starts_with("音频时长不符") {
-                    mismatch = Some(e)
+                if e.starts_with("仅收到短片段") || e.starts_with("音频时长不符") {
+                    if mismatch.is_none() || e.starts_with("仅收到短片段") {
+                        mismatch = Some(e)
+                    }
                 } else {
                     error = Some(e)
                 }
                 return Ok(None);
             }
         };
+        if work.is_some_and(|w| w.flac_only) && ext != "flac" {
+            error = Some("未提供 FLAC 原文件".to_string());
+            return Ok(None);
+        }
         if let Some(g) = permit.as_mut() {
             **g = true;
         }
@@ -526,10 +617,62 @@ fn obtain(
         }
     })
 }
+fn checked_download(song: &Song, q: Quality) -> Option<Vec<u8>> {
+    let dir = storage::cache_dir();
+    let key = stem(song, q);
+    let record = dir.with_file_name("verified").join(format!("{key}.json"));
+    let v = lookup(&record, song, q)?;
+    if q == Quality::Flac && v.ext != "flac" {
+        return None;
+    }
+    let p = dir.join(format!("{key}.{}", v.ext));
+    if fs::metadata(&p).ok()?.len() > MAX {
+        return None;
+    }
+    let b = fs::read(p).ok()?;
+    if fingerprint(&b) != v.digest {
+        return None;
+    }
+    inspect(b, song.duration_secs)
+        .ok()
+        .filter(|(_, ext)| q != Quality::Flac || *ext == "flac")
+        .map(|(data, _)| data)
+}
+pub(crate) fn online_download(
+    song: &Song,
+    q: Quality,
+    progress: impl FnMut(u64),
+) -> Result<Vec<u8>, String> {
+    if song.platform == Platform::Local {
+        return Err("本地曲目不使用在线加速".into());
+    }
+    let (mut plan, manual) = sources::plan(song);
+    // No private libraries in the public download scheduler.
+    plan.retain(|i| *i == 0 || sources::public_index(*i).is_some());
+    let song = song.clone();
+    sources::download(&plan, manual, q == Quality::Flac, progress, move |i, w| {
+        if i == 0 {
+            if let Some(bytes) = checked_download(&song, q) {
+                let mut lock = w.acquire().ok_or_else(sources::Problem::cancelled)?;
+                *lock = true;
+                sources::note("下载", "使用本机同音质已校验的副本");
+                return Ok(bytes);
+            }
+            obtain(&song, q, None, Some(w)).map(|(data, _, _)| data)
+        } else {
+            public_audio::audio(
+                sources::public_index(i).ok_or_else(sources::Problem::missing)?,
+                &song,
+                w,
+            )
+            .map(|(data, _)| data)
+        }
+    })
+}
 #[allow(dead_code)]
 pub fn download_source(song: &Song, q: Quality, path: &Path) -> Result<(), String> {
-    let (bytes, _, _) = obtain(song, q, None, None).map_err(|e| e.1)?;
-    fs::write(path, bytes).map_err(|_| "空间不足".into())
+    let data = online_download(song, q, |_| {})?;
+    fs::write(path, data).map_err(|_| "空间不足".into())
 }
 fn lookup(path: &Path, song: &Song, q: Quality) -> Option<Verified> {
     let v: Verified = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
@@ -542,14 +685,22 @@ fn intact(path: &Path, v: &Verified) -> bool {
     fs::metadata(path).is_ok_and(|m| m.len() <= MAX)
         && fs::read(path).is_ok_and(|b| fingerprint(&b) == v.digest)
 }
+#[path = "community.rs"]
+pub(crate) mod community;
 #[path = "libraries.rs"]
 pub(crate) mod libraries;
+#[path = "peer.rs"]
+pub(crate) mod peer;
 #[path = "prewarm.rs"]
 pub(crate) mod prewarm;
 #[path = "public_audio.rs"]
 mod public_audio;
+#[path = "public_mesh.rs"]
+pub(crate) mod public_mesh;
 #[path = "sources.rs"]
 pub(crate) mod sources;
+#[path = "stream.rs"]
+pub(crate) mod stream;
 
 pub(crate) fn local_match(song: &Song, locals: &[Song]) -> Option<PathBuf> {
     locals
@@ -608,6 +759,9 @@ pub fn fetch_with_library(
         return Err("已切换歌曲".into());
     }
     if song.platform == Platform::Local {
+        if let Some(id) = song.id.strip_prefix("peer://") {
+            return peer::playback(id, generation);
+        }
         let p = PathBuf::from(&song.id);
         if p.is_absolute() && p.is_file() {
             return Ok((p, "本地文件".into()));
@@ -655,8 +809,8 @@ pub fn fetch_with_library(
             let ext = verified.ext.clone();
             Ok((bytes, ext, Some(verified), via))
         } else {
-            let (bytes, ext) = if id <= 3 {
-                public_audio::audio(id - 1, &track, work)?
+            let (bytes, ext) = if let Some(index) = sources::public_index(id) {
+                public_audio::audio(index, &track, work)?
             } else {
                 libraries::audio(id - 4, &track, work)?
             };
@@ -674,6 +828,7 @@ pub fn fetch_with_library(
     let (id, (bytes, ext, verified, via)) = match result {
         Ok(hit) => hit,
         Err(reason) => {
+            stream::reject(generation);
             if let Some(hit) = backup {
                 return Ok(hit);
             }
@@ -693,7 +848,11 @@ pub fn fetch_with_library(
     } else {
         dir.join(format!("{}~source{id}.{ext}", song.cache_stem()))
     };
-    atomic(&target, &bytes).map_err(|_| "写入音频缓存失败")?;
+    atomic(&target, &bytes).map_err(|_| {
+        stream::reject(generation);
+        "写入音频缓存失败"
+    })?;
+    stream::commit(generation, &target);
     if let Some(v) = verified {
         if fs::create_dir_all(records).is_ok() {
             if let Ok(json) = serde_json::to_vec(&v) {
@@ -720,6 +879,55 @@ mod tests {
             cover_url: None,
         }
     }
+    #[test]
+    fn slow_catalog_match_does_not_hold_up_other_metadata() {
+        use std::sync::{mpsc, Mutex};
+        let (tx, rx) = mpsc::channel::<()>();
+        let wait = Mutex::new(rx);
+        let sample = Instant::now();
+        let hit = cross_lookup(
+            [Platform::Kuwo, Platform::Netease],
+            &|| true,
+            move |dest| {
+                if dest == Platform::Kuwo {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                }
+                let mut s = song();
+                s.platform = dest;
+                Some(s)
+            },
+            |s| Ok(Some(s.platform)),
+        )
+        .unwrap();
+        let elapsed = sample.elapsed();
+        let _ = tx.send(());
+        assert_eq!(hit, Some(Platform::Netease));
+        assert!(elapsed >= Duration::from_millis(400));
+        eprintln!(
+            "independent second catalogue matched in {}ms",
+            elapsed.as_millis()
+        );
+    }
+    #[test]
+    fn fast_match_does_not_search_twice_or_ignore_cancellation() {
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicU64::new(0));
+        for live in [false, true] {
+            let count = calls.clone();
+            let result = cross_lookup(
+                [Platform::Kuwo, Platform::Netease],
+                &|| live,
+                move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Some(song())
+                },
+                |_| Ok(Some(true)),
+            );
+            assert_eq!(result.is_ok(), live);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn versions() {
         let a = song();
@@ -801,6 +1009,16 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
     #[test]
+    fn distinguish_preview_and_other_recordings() {
+        let preview = inspect(wav(11), 269).unwrap_err();
+        assert!(preview.starts_with("仅收到短片段"));
+        assert!(preview.contains("11.00") && preview.contains("269"));
+        assert!(inspect(wav(35), 43)
+            .unwrap_err()
+            .starts_with("音频时长不符"));
+        assert!(inspect(wav(11), 11).is_ok());
+    }
+    #[test]
     fn integrity() {
         assert!(inspect(wav(6), 6).is_ok());
         assert!(inspect(wav(30), 180).is_err());
@@ -831,7 +1049,7 @@ mod tests {
         let loaded = lookup(&path, &s, q).unwrap();
         assert!(lookup(&path, &s, Quality::Q128k).is_none());
         let mut calls = vec![];
-        let result = routes(&s, Some(&loaded), |_, r| {
+        let result = routes(&s, Some(&loaded), &|| true, |_, r| {
             calls.push(r);
             Ok((r == Route::Primary).then_some(true))
         })
@@ -857,7 +1075,7 @@ mod tests {
         });
         assert!(r.is_ok());
         assert_eq!(n, 2);
-        let _ = retry(Instant::now(), || {
+        let _ = retry::<Vec<u8>>(Instant::now(), || {
             n += 1;
             Err(Failure::Denied)
         });
